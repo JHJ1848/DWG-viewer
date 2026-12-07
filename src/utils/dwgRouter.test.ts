@@ -145,3 +145,31 @@ test('isDefaultSamplesWorkspaceDir and normalizeMinioObjectPath utility checks',
   assert.equal(normalizeMinioObjectPath('dwg/02.dwg'), 'dwg/02.dwg');
   assert.equal(normalizeMinioObjectPath('dwg/02.dwg', 'drawings'), 'drawings/dwg/02.dwg');
 });
+
+test('[01_dwg_render Stage1] routes support multi-format files and optional pane/window params', () => {
+  const pdfRoute = parseDwgRouteFromLocation(
+    '/builtin/' + encodeURIComponent('规格说明书.pdf'),
+    '?dir=D%3A%5CDocs&pane=split&window=w2'
+  );
+  assert.deepEqual(pdfRoute, {
+    mode: 'builtin',
+    filePath: '规格说明书.pdf',
+    workspaceDir: 'D:\\Docs',
+    pane: 'split',
+    windowId: 'w2',
+  });
+  assert.equal(
+    buildDwgRouteUrl(pdfRoute),
+    `/builtin/${encodeURIComponent('规格说明书.pdf')}?dir=D%3A%5CDocs&pane=split&window=w2`
+  );
+
+  const glbMinio = parseDwgRouteFromLocation('/minio/assets/models/site.glb', '?pane=right');
+  assert.deepEqual(glbMinio, {
+    mode: 'minio',
+    filePath: 'assets/models/site.glb',
+    minioEndpoint: undefined,
+    pane: 'right',
+  });
+  assert.equal(buildDwgRouteUrl(glbMinio), '/minio/assets/models/site.glb?pane=right');
+  assert.equal(buildBuiltinFetchUrl('model.glb', 'D:\\Models'), '/api/workspace/file?name=model.glb&dir=D%3A%5CModels');
+});

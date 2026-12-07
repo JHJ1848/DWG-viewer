@@ -31,6 +31,7 @@ import {
   createDwgStubBuffer,
   decompressGzipToEnvelope,
   DwgParseResultPayload,
+  DwgZStats,
   extractDwgStubToken,
   isGzipCacheFile,
   normalizeDwgFileNameForConverter,
@@ -51,6 +52,23 @@ import {
   getDeviceMemoryProfile,
   DeviceMemoryProfile,
 } from '../utils/deviceProfile';
+import {
+  DwgDimensionMode,
+  DwgInteractiveTool,
+  DwgOrientationState,
+  DwgProjectionMode,
+  DwgViewOrientationController,
+  DwgViewPreset,
+} from './dwgViewOrientation';
+
+export type {
+  DwgDimensionMode,
+  DwgInteractiveTool,
+  DwgOrientationState,
+  DwgProjectionMode,
+  DwgViewPreset,
+} from './dwgViewOrientation';
+export type { DwgZStats } from '../utils/dwgGzipCache';
 
 export type DwgPipelineMode = 'detecting' | 'gzip_cache' | 'dwg_full_parse';
 
@@ -110,6 +128,8 @@ export interface DwgCacheStatusInfo {
   totalElapsedMs: number;
   entityCount: number;
   layerCount: number;
+  zStats?: DwgZStats;
+  has3dElevation?: boolean;
 }
 
 export interface DwgLoadedMeta {
@@ -118,6 +138,8 @@ export interface DwgLoadedMeta {
   versionLabel: string;
   sourceUrl?: string;
   cacheInfo?: DwgCacheStatusInfo;
+  zStats?: DwgZStats;
+  has3dElevation?: boolean;
 }
 
 export interface DwgViewerCallbacks {
@@ -125,7 +147,11 @@ export interface DwgViewerCallbacks {
   onLoaded?: (meta: DwgLoadedMeta) => void;
   onError?: (message: string) => void;
   onCacheListChanged?: (entries: LocalGzipCacheMeta[]) => void;
+  /** [01_dwg_render Stage2] 2D/3D 视角状态变化回调 */
+  onOrientationChange?: (state: DwgOrientationState) => void;
 }
+
+export type DwgViewSlot = 'main' | 'split';
 
 export interface LoadFromUrlOptions {
   /** Optional custom file name when URL does not end in .dwg */
@@ -168,11 +194,23 @@ interface PendingParseContext {
   fileName: string;
   versionLabel: string;
   bypassCache?: boolean;
+  sessionToken?: number;
 }
 
 interface ConverterHooks {
-  onStageUpdate: (stageId: DwgStageId, minPercent: number, detail: string) => void;
-  onCacheResolved: (info: Omit<DwgCacheStatusInfo, 'totalElapsedMs'>) => void;
+  onStageUpdate: (
+    stageId: DwgStageId,
+    minPercent: number,
+    detail: string,
+    sessionToken?: number
+  ) => void;
+  onCacheResolved: (info: Omit<DwgCacheStatusInfo, 'totalElapsedMs'>, sessionToken?: number) => void;
+  onCacheSaved?: (sessionToken?: number) => void;
+  onZStatsResolved?: (
+    zStats: DwgZStats | undefined,
+    has3dElevation: boolean,
+    sessionToken?: number
+  ) => void;
   getProfile?: () => DeviceMemoryProfile;
 }
 
@@ -183,7 +221,10 @@ interface ConverterHooks {
  * 3. Automatic Gzip compression (`CompressionStream('gzip')`) and local persistence after cold WASM parse.
  */
 class CachedLibreDwgConverter extends AcDbLibreDwgConverter {
-  private stubPayloads = new Map<string, DwgParseResultPayload<DwgDatabase>>();
+  private stubPayloads = new Map<
+    string,
+    { payload: DwgParseResultPayload<DwgDatabase>; sessionToken?: number }
+  >();
   private pendingContext: PendingParseContext | null = null;
   private hooks: ConverterHooks;
   private tracker: ProgressTracker;
@@ -202,11 +243,19 @@ class CachedLibreDwgConverter extends AcDbLibreDwgConverter {
     this.pendingContext = ctx;
   }
 
+  public clearPendingContext(sessionToken?: number): void {
+    // [11_agent_refactor Phase0] 仅清理匹配当前加载令牌的解析上下文，防止并发切图误清后续任务上下文
+    if (sessionToken === undefined || this.pendingContext?.sessionToken === sessionToken) {
+      this.pendingContext = null;
+    }
+  }
+
   public registerStubPayload(
     token: string,
-    payload: DwgParseResultPayload<DwgDatabase>
+    payload: DwgParseResultPayload<DwgDatabase>,
+    sessionToken?: number
   ): void {
-    this.stubPayloads.set(token, payload);
+    this.stubPayloads.set(token, { payload, sessionToken });
   }
 
   protected override async parse(
@@ -223,9 +272,10 @@ class CachedLibreDwgConverter extends AcDbLibreDwgConverter {
         this.hooks.onStageUpdate(
           'WASM_DECODE',
           52,
-          '已从图纸缓存载入模型数据...'
+          '已从图纸缓存载入模型数据...',
+          injected.sessionToken
         );
-        return injected as AcDbParsingTaskResult<DwgDatabase>;
+        return injected.payload as AcDbParsingTaskResult<DwgDatabase>;
       }
     }
 
@@ -233,6 +283,7 @@ class CachedLibreDwgConverter extends AcDbLibreDwgConverter {
     const fileName = ctx?.fileName || 'drawing.dwg';
     const versionLabel = ctx?.versionLabel || 'AutoCAD DWG';
     const bypassCache = Boolean(ctx?.bypassCache);
+    const sessionToken = ctx?.sessionToken;
     // IMPORTANT: Capture byteLength BEFORE super.parse(data) transfers and detaches the ArrayBuffer to Web Worker!
     const inputByteLength = data.byteLength;
     const fingerprint = computeDwgFingerprint(data);
@@ -243,32 +294,41 @@ class CachedLibreDwgConverter extends AcDbLibreDwgConverter {
       const hit = await getAndDecompressGzipCache(
         fingerprint,
         (pct, detail) => {
-          this.hooks.onStageUpdate('WASM_DECODE', pct, detail);
+          this.hooks.onStageUpdate('WASM_DECODE', pct, detail, sessionToken);
         },
         currentProfile
       );
       if (hit && hit.payload && hit.payload.model) {
         const ratioPct = Math.round(hit.meta.compressionRatio * 100);
         const isServerHit = hit.hitLayer === 'server-shared';
+        const hitZStats = hit.meta.zStats || (hit.payload.data?.zStats as DwgZStats | undefined);
+        const has3d = hit.meta.has3dElevation ?? false;
         this.tracker.setPipelineMode('gzip_cache');
         this.hooks.onStageUpdate(
           'WASM_DECODE',
           54,
-          `已命中${isServerHit ? '服务端共享' : '本地'}缓存 (${formatByteSize(hit.meta.compressedBytes)})，解压耗时 ${hit.decompressMs}ms`
+          `已命中${isServerHit ? '服务端共享' : '本地'}缓存 (${formatByteSize(hit.meta.compressedBytes)})，解压耗时 ${hit.decompressMs}ms`,
+          sessionToken
         );
-        this.hooks.onCacheResolved({
-          source: isServerHit ? 'server-gzip-shared' : 'local-gzip-idb',
-          fingerprint,
-          fileName: hit.meta.fileName || fileName,
-          originalByteLength: hit.meta.originalByteLength || inputByteLength,
-          rawJsonBytes: hit.meta.rawJsonBytes,
-          compressedBytes: hit.meta.compressedBytes,
-          compressionRatio: hit.meta.compressionRatio,
-          wasmParseMs: hit.meta.wasmParseMs,
-          decompressMs: hit.decompressMs,
-          entityCount: hit.meta.entityCount,
-          layerCount: hit.meta.layerCount,
-        });
+        this.hooks.onZStatsResolved?.(hitZStats, has3d, sessionToken);
+        this.hooks.onCacheResolved(
+          {
+            source: isServerHit ? 'server-gzip-shared' : 'local-gzip-idb',
+            fingerprint,
+            fileName: hit.meta.fileName || fileName,
+            originalByteLength: hit.meta.originalByteLength || inputByteLength,
+            rawJsonBytes: hit.meta.rawJsonBytes,
+            compressedBytes: hit.meta.compressedBytes,
+            compressionRatio: hit.meta.compressionRatio,
+            wasmParseMs: hit.meta.wasmParseMs,
+            decompressMs: hit.decompressMs,
+            entityCount: hit.meta.entityCount,
+            layerCount: hit.meta.layerCount,
+            zStats: hitZStats,
+            has3dElevation: has3d,
+          },
+          sessionToken
+        );
         return hit.payload as AcDbParsingTaskResult<DwgDatabase>;
       }
     }
@@ -278,11 +338,14 @@ class CachedLibreDwgConverter extends AcDbLibreDwgConverter {
     this.hooks.onStageUpdate(
       'WASM_DECODE',
       22,
-      `正在解析图纸二进制结构 (${formatByteSize(inputByteLength)})...`
+      `正在解析图纸二进制结构 (${formatByteSize(inputByteLength)})...`,
+      sessionToken
     );
     const parseStart = performance.now();
     const parsedResult = await super.parse(data, timeout);
     const wasmParseMs = Math.max(1, Math.round(performance.now() - parseStart));
+    const parsedZStats = (parsedResult as any)?.data?.zStats as DwgZStats | undefined;
+    this.hooks.onZStatsResolved?.(parsedZStats, true, sessionToken);
 
     // 4. Asynchronous decoupled Gzip cache persistence:
     // =========================================================================
@@ -300,7 +363,8 @@ class CachedLibreDwgConverter extends AcDbLibreDwgConverter {
     this.hooks.onStageUpdate(
       'ENTITY_CONVERSION',
       52,
-      `图纸解码完成 (${(wasmParseMs / 1000).toFixed(1)}s)，正在构建渲染模型...`
+      `图纸解码完成 (${(wasmParseMs / 1000).toFixed(1)}s)，正在构建渲染模型...`,
+      sessionToken
     );
 
     setTimeout(() => {
@@ -315,19 +379,26 @@ class CachedLibreDwgConverter extends AcDbLibreDwgConverter {
             payload: parsedResult as DwgParseResultPayload,
           });
 
-          this.hooks.onCacheResolved({
-            source: 'wasm-cold',
-            fingerprint: record.fingerprint,
-            fileName: record.fileName,
-            originalByteLength: record.originalByteLength,
-            rawJsonBytes: record.rawJsonBytes,
-            compressedBytes: record.compressedBytes,
-            compressionRatio: record.compressionRatio,
-            wasmParseMs,
-            decompressMs: 0,
-            entityCount: record.entityCount,
-            layerCount: record.layerCount,
-          });
+          this.hooks.onCacheResolved(
+            {
+              source: 'wasm-cold',
+              fingerprint: record.fingerprint,
+              fileName: record.fileName,
+              originalByteLength: record.originalByteLength,
+              rawJsonBytes: record.rawJsonBytes,
+              compressedBytes: record.compressedBytes,
+              compressionRatio: record.compressionRatio,
+              wasmParseMs,
+              decompressMs: 0,
+              entityCount: record.entityCount,
+              layerCount: record.layerCount,
+              zStats: record.zStats,
+              has3dElevation: record.has3dElevation,
+            },
+            sessionToken
+          );
+          // [11_agent_refactor Phase0] 异步缓存落盘完成后携带令牌回调刷新缓存列表，避免过期任务或已销毁引擎触发冗余请求
+          this.hooks.onCacheSaved?.(sessionToken);
         } catch (err) {
           console.warn('[CachedLibreDwgConverter] Background Gzip cache persistence failed:', err);
         }
@@ -604,20 +675,35 @@ export class DwgViewerEngine {
   private callbacks: DwgViewerCallbacks;
   private tracker: ProgressTracker;
   private mounted = false;
+  private viewSlot: DwgViewSlot = 'main';
   private gpuInfo: GpuHardwareInfo = detectGpuHardware();
   private unmountProtection: (() => void) | null = null;
   private resizeCleanup: (() => void) | null = null;
+  private docActivatedCleanup: (() => void) | null = null;
+  private openProgressCleanup: (() => void) | null = null;
+  private refitIntervalId: ReturnType<typeof setInterval> | null = null;
+  // [11_agent_refactor Phase0] 单调递增加载令牌：切图/销毁时使旧图纸异步回调自动失效
+  private activeLoadToken = 0;
   private converter: CachedLibreDwgConverter | null = null;
   private lastResolvedCache: Omit<DwgCacheStatusInfo, 'totalElapsedMs'> | null = null;
   private currentFingerprint: string | null = null;
   private memoryProfile: DeviceMemoryProfile;
+  // [01_dwg_render Stage2] 2D/3D 视角旋转控制器与当前图纸 Z 轴高程元数据
+  private orientationController = new DwgViewOrientationController();
+  private orientationUnsubscribe: (() => void) | null = null;
+  private currentZStats: DwgZStats | null = null;
+  private currentHas3dElevation = true;
 
-  constructor(callbacks: DwgViewerCallbacks = {}) {
+  constructor(callbacks: DwgViewerCallbacks = {}, slot: DwgViewSlot = 'main') {
     this.callbacks = callbacks;
+    this.viewSlot = slot;
     this.memoryProfile = getDeviceMemoryProfile();
     this.tracker = new ProgressTracker((state) => {
       this.callbacks.onProgress?.(state);
     });
+    if (callbacks.onOrientationChange) {
+      this.orientationUnsubscribe = this.orientationController.subscribe(callbacks.onOrientationChange);
+    }
   }
 
   public getGpuInfo(): GpuHardwareInfo {
@@ -645,8 +731,20 @@ export class DwgViewerEngine {
    * Applies the target pixel ratio from memory profile to the Three.js WebGL renderer
    * to strictly prevent multi-hundred megabyte renderbuffer allocations on Retina screens.
    */
+  /**
+   * [01_dwg_render Stage2] 根据引擎绑定的槽位 ('main' | 'split') 解析对应的 AcTrView2d 实例。
+   */
+  private getTargetView(docManager?: AcApDocManager | null): any {
+    const dm = docManager || AcApDocManager.tryGetInstance();
+    if (!dm) return null;
+    if (this.viewSlot === 'split') {
+      return dm.splitView || dm.curView;
+    }
+    return dm.mainView || dm.curView;
+  }
+
   private applyPixelRatioToView(view?: any): void {
-    const targetView = view || AcApDocManager.tryGetInstance()?.curView;
+    const targetView = view || this.getTargetView();
     if (!targetView) return;
     const threeRenderer =
       targetView._renderer?._renderer ||
@@ -686,9 +784,18 @@ export class DwgViewerEngine {
    * Prevents the previous drawing (~150-200MB of WebGL geometries) from overlapping with the new
    * drawing's decompression/model construction on iOS WebKit.
    */
+  private clearRefitTimer(): void {
+    if (this.refitIntervalId !== null) {
+      clearInterval(this.refitIntervalId);
+      this.refitIntervalId = null;
+    }
+  }
+
   private async releasePreviousSceneBeforeLoad(): Promise<void> {
+    // [11_agent_refactor Phase0] 切图前立即清理旧图纸遗留的异步 refit 定时器，防止误重置新图视口
+    this.clearRefitTimer();
     try {
-      const curView = AcApDocManager.tryGetInstance()?.curView as any;
+      const curView = this.getTargetView() as any;
       if (!curView) return;
       if (typeof curView.abortConversion === 'function') {
         curView.abortConversion();
@@ -751,12 +858,49 @@ export class DwgViewerEngine {
         timeout: 180000,
       },
       {
-        onStageUpdate: (stageId, minPct, detail) => {
+        onStageUpdate: (stageId, minPct, detail, sessionToken) => {
+          // [11_agent_refactor Phase0] 引擎已销毁或加载令牌过期时丢弃阶段进度更新，防止并发切图污染进度状态
+          if (
+            !this.mounted ||
+            (sessionToken !== undefined && sessionToken !== this.activeLoadToken)
+          ) {
+            return;
+          }
           this.tracker.setStage(stageId, minPct, detail);
         },
-        onCacheResolved: (info) => {
+        onCacheResolved: (info, sessionToken) => {
+          // [11_agent_refactor Phase0] 若用户已切走图纸或引擎已销毁，丢弃过期冷解析异步缓存状态更新
+          if (
+            !this.mounted ||
+            (sessionToken !== undefined && sessionToken !== this.activeLoadToken)
+          ) {
+            return;
+          }
           this.lastResolvedCache = info;
           this.currentFingerprint = info.fingerprint;
+        },
+        onCacheSaved: (sessionToken) => {
+          if (
+            !this.mounted ||
+            (sessionToken !== undefined && sessionToken !== this.activeLoadToken)
+          ) {
+            return;
+          }
+          void this.refreshCacheList();
+        },
+        onZStatsResolved: (zStats, has3dElevation, sessionToken) => {
+          if (
+            !this.mounted ||
+            (sessionToken !== undefined && sessionToken !== this.activeLoadToken)
+          ) {
+            return;
+          }
+          this.currentZStats = zStats || null;
+          this.currentHas3dElevation = has3dElevation;
+          this.orientationController.setElevationMeta({
+            hasNonZeroZ: Boolean(zStats?.hasNonZeroZ),
+            has3dElevationInCache: has3dElevation,
+          });
         },
         getProfile: () => this.memoryProfile,
       },
@@ -764,29 +908,51 @@ export class DwgViewerEngine {
     );
     AcDbDatabaseConverterManager.instance.register(AcDbFileType.DWG, this.converter);
 
-    const docManager = AcApDocManager.createInstance({
-      container,
-      busyIndicatorHost: container,
-      autoResize: true,
-      baseUrl: `${window.location.origin}/`,
-      preloadDefaultFonts: false,
-      useMainThreadDraw: false,
-      builtinOpenFileDialog: false,
-      notificationCenter: false,
-      webworkerFileUrls: {
-        dwgParser: parserWorkerUrl,
-        mtextRender: `${window.location.origin}/workers/mtext-renderer-worker.js`,
-      },
-    });
+    const docManager =
+      this.viewSlot === 'split'
+        ? AcApDocManager.tryGetInstance() ||
+          AcApDocManager.createInstance({
+            container,
+            busyIndicatorHost: container,
+            autoResize: true,
+            baseUrl: `${window.location.origin}/`,
+            preloadDefaultFonts: false,
+            useMainThreadDraw: false,
+            builtinOpenFileDialog: false,
+            notificationCenter: false,
+            webworkerFileUrls: {
+              dwgParser: parserWorkerUrl,
+              mtextRender: `${window.location.origin}/workers/mtext-renderer-worker.js`,
+            },
+          })
+        : AcApDocManager.createInstance({
+            container,
+            busyIndicatorHost: container,
+            autoResize: true,
+            baseUrl: `${window.location.origin}/`,
+            preloadDefaultFonts: false,
+            useMainThreadDraw: false,
+            builtinOpenFileDialog: false,
+            notificationCenter: false,
+            webworkerFileUrls: {
+              dwgParser: parserWorkerUrl,
+              mtextRender: `${window.location.origin}/workers/mtext-renderer-worker.js`,
+            },
+          });
 
     if (!docManager) return;
+    if (this.viewSlot === 'split') {
+      docManager.ensureSplitView(container);
+    }
     (window as any).__cadDocManager = docManager;
 
     // 🛡️ WebGL Framebuffer Initialization & iOS Safari Resize Guard:
     // Respect active profile pixelRatio (1.25 on iOS/defense mode) immediately
     // and guard against window resize events (e.g., iOS URL bar collapse) resetting DPR to 3.0.
-    if (docManager.curView) {
-      this.applyPixelRatioToView(docManager.curView);
+    const initialView = this.getTargetView(docManager);
+    if (initialView) {
+      this.applyPixelRatioToView(initialView);
+      this.orientationController.attachView(initialView);
     }
 
     if (typeof window !== 'undefined') {
@@ -794,6 +960,7 @@ export class DwgViewerEngine {
         if (this.memoryProfile.defenseModeEnabled || this.memoryProfile.isMobile) {
           this.applyPixelRatioToView();
         }
+        this.orientationController.applySafeClippingPlanes();
       };
       window.addEventListener('resize', onWindowResize, { passive: true });
       this.resizeCleanup = () => {
@@ -802,9 +969,11 @@ export class DwgViewerEngine {
     }
 
     const bindProgressEvents = () => {
+      this.openProgressCleanup?.();
+      this.openProgressCleanup = null;
       const doc = docManager.curDocument;
       if (!doc) return;
-      doc.database.events.openProgress.addEventListener((args: any) => {
+      const openProgressHandler = (args: any) => {
         const pct = Math.min(99, Math.max(10, Math.round(args.percentage || 0)));
         const stageStr = String(args.stage);
         const mode = this.tracker.getPipelineMode();
@@ -843,14 +1012,22 @@ export class DwgViewerEngine {
             '正在加载矢量字库与文本排版...'
           );
         }
-      });
+      };
+      doc.database.events.openProgress.addEventListener(openProgressHandler);
+      this.openProgressCleanup = () => {
+        doc.database.events.openProgress.removeEventListener(openProgressHandler);
+      };
     };
 
     bindProgressEvents();
-    docManager.events.documentActivated.addEventListener(() => {
+    const docActivatedHandler = () => {
       bindProgressEvents();
       this.configureInteractiveView();
-    });
+    };
+    docManager.events.documentActivated.addEventListener(docActivatedHandler);
+    this.docActivatedCleanup = () => {
+      docManager.events.documentActivated.removeEventListener(docActivatedHandler);
+    };
 
     this.unmountProtection = setupWebGlContextProtection(container, () => {
       const activeDoc = docManager.curDocument;
@@ -866,6 +1043,25 @@ export class DwgViewerEngine {
    * Destroys engine event listeners and context protections.
    */
   public destroy(): void {
+    // [11_agent_refactor Phase0] 彻底停掉加载令牌、进度/居中定时器以及 SDK 文档事件监听，防止内存与回调泄漏
+    this.activeLoadToken++;
+    this.mounted = false;
+    this.clearRefitTimer();
+    this.tracker.stop();
+    this.converter?.setPendingContext(null);
+    if (this.orientationUnsubscribe) {
+      this.orientationUnsubscribe();
+      this.orientationUnsubscribe = null;
+    }
+    this.orientationController.dispose();
+    if (this.openProgressCleanup) {
+      this.openProgressCleanup();
+      this.openProgressCleanup = null;
+    }
+    if (this.docActivatedCleanup) {
+      this.docActivatedCleanup();
+      this.docActivatedCleanup = null;
+    }
     if (this.resizeCleanup) {
       this.resizeCleanup();
       this.resizeCleanup = null;
@@ -898,17 +1094,32 @@ export class DwgViewerEngine {
     // 先检查 L1 (IndexedDB) 与 L2 (服务端共享) 中是否存在同名 DWG 的 Gzip 缓存。
     // 若命中，直接路由至 loadFromCachedFingerprint 进行极速加载，彻底免去大文件网络传输与 WASM 二进制解码！
     // =========================================================================
+    // [11_agent_refactor Phase0] 在查询缓存索引前即分配 urlLoadToken，确保缓存命中/回退路径全程受同一并发令牌保护
+    const urlLoadToken = ++this.activeLoadToken;
+
     if (!options.bypassCache && !isGzipCacheFile(fileName)) {
       try {
         const matchedCache = await findGzipCacheByFileName(fileName);
+        if (urlLoadToken !== this.activeLoadToken) {
+          return false;
+        }
         if (matchedCache && matchedCache.fingerprint) {
-          return await this.loadFromCachedFingerprint(matchedCache.fingerprint);
+          return await this.loadFromCachedFingerprint(
+            matchedCache.fingerprint,
+            urlLoadToken
+          );
         }
       } catch {
+        if (urlLoadToken !== this.activeLoadToken) {
+          return false;
+        }
         // Fallback to standard network fetch
       }
     }
 
+    if (urlLoadToken !== this.activeLoadToken) {
+      return false;
+    }
     this.tracker.start('', 'detecting');
     this.tracker.setStage(
       'FETCH_OR_READ',
@@ -976,8 +1187,14 @@ export class DwgViewerEngine {
         buffer = await response.arrayBuffer();
       }
 
-      return await this.loadFromBuffer(fileName, buffer, resolvedUrl, options.bypassCache);
+      if (urlLoadToken !== this.activeLoadToken) {
+        return false;
+      }
+      return await this.loadFromBuffer(fileName, buffer, resolvedUrl, options.bypassCache, urlLoadToken);
     } catch (err: any) {
+      if (urlLoadToken !== this.activeLoadToken) {
+        return false;
+      }
       const msg = err?.message || `无法从地址加载图纸: ${trimmedUrl}`;
       this.tracker.error();
       this.callbacks.onError?.(msg);
@@ -992,11 +1209,12 @@ export class DwgViewerEngine {
     fileName: string,
     buffer: ArrayBuffer,
     sourceUrl?: string,
-    bypassCache = false
+    bypassCache = false,
+    inheritedLoadToken?: number
   ): Promise<boolean> {
     // Auto-detect if the buffer or fileName is a Gzip-compressed cache file (.dwg.cache.gz)
     if (isGzipCacheFile(fileName, buffer)) {
-      return this.loadFromGzipCacheBuffer(fileName, buffer, sourceUrl);
+      return this.loadFromGzipCacheBuffer(fileName, buffer, sourceUrl, inheritedLoadToken);
     }
 
     const docManager = AcApDocManager.tryGetInstance();
@@ -1006,6 +1224,7 @@ export class DwgViewerEngine {
       return false;
     }
 
+    const sessionToken = inheritedLoadToken ?? ++this.activeLoadToken;
     const fileSizeLabel = formatByteSize(buffer.byteLength);
     this.tracker.start(fileSizeLabel, bypassCache ? 'dwg_full_parse' : 'detecting');
     this.tracker.setStage(
@@ -1024,45 +1243,44 @@ export class DwgViewerEngine {
     }
 
     this.lastResolvedCache = null;
+    this.currentZStats = null;
+    this.currentHas3dElevation = true;
     const cleanDwgName = normalizeDwgFileNameForConverter(fileName);
     this.converter.setPendingContext({
       fileName: cleanDwgName,
       versionLabel: headerInfo.versionLabel,
       bypassCache,
+      sessionToken,
     });
 
     try {
       await this.releasePreviousSceneBeforeLoad();
-      // =========================================================================
-      // 🛡️ 架构防卡死与防 OOM 核心配置 (DO NOT MODIFY / 严禁篡改):
-      // 【背景与痛点】:
-      // 针对 50MB+ 超大 DWG（如 66MB 和 50MB 样图等数十万图元图纸）：
-      // 1. 若 cooperativeYield=false 或 minimumChunkSize 过大(如 5000)，SDK 会在单个 JS 同步宏任务
-      //    中持续运行 30~50 秒，完全剥夺浏览器主线程让出机制，直接触发 Chrome "页面无响应" 弹窗！
-      // 2. 连续同步执行阻止了 V8 引擎进行增量垃圾回收 (GC)，导致数十万瞬时图元对象瞬间挤爆内存，
-      //    在手机端浏览器（iOS WebKit / Android Chrome 内存上限通常 1.0~1.5GB）引发致命 OOM 闪退！
-      // 【解决方案】:
-      // 1. cooperativeYield: 强制设为 true，驱动 AcDbBatchProcessing 定期调用 accmYieldToUi() 让出主线程。
-      // 2. progressiveRendering: 设为 true，实现渐进式增量渲染，保持 UI 60fps 顺畅刷新。
-      // 3. minimumChunkSize: 基于文件大小自适应计算 (大图 200~300，小图 1000)，平衡吞吐量与线程响应度。
-      // =========================================================================
+      if (sessionToken !== this.activeLoadToken) {
+        return false;
+      }
       const adaptiveChunkSize = calculateAdaptiveChunkSize(
         {
           byteLength: buffer.byteLength,
         },
         this.memoryProfile
       );
+      const targetView = this.getTargetView(docManager);
 
       let ok: boolean;
       try {
-        ok = await docManager.openDocument(cleanDwgName, buffer, {
-          mode: AcEdOpenMode.Read,
-          openViewMode: AcApOpenViewMode.Extents,
-          progressiveRendering: true,
-          cooperativeYield: true,
-          skipSpatialIndex: false,
-          minimumChunkSize: adaptiveChunkSize,
-        } as any);
+        ok = await docManager.openDocument(
+          cleanDwgName,
+          buffer,
+          {
+            mode: AcEdOpenMode.Read,
+            openViewMode: AcApOpenViewMode.Extents,
+            progressiveRendering: true,
+            cooperativeYield: true,
+            skipSpatialIndex: false,
+            minimumChunkSize: adaptiveChunkSize,
+          } as any,
+          this.viewSlot === 'split' ? targetView : undefined
+        );
       } catch (openErr: any) {
         // 🛡️ 平滑降级 (AcTrScene No Layout Fallback):
         // 针对部分缺乏图纸空间或 modelSpaceBtrId 未完成映射的异常，若当前文档已就绪则平滑放行，避免阻断渲染
@@ -1075,6 +1293,9 @@ export class DwgViewerEngine {
         }
       }
 
+      if (sessionToken !== this.activeLoadToken) {
+        return false;
+      }
       if (!ok) {
         throw new Error(`无法解析 ${cleanDwgName}，请检查 DWG 图纸版本或数据完整性`);
       }
@@ -1085,8 +1306,17 @@ export class DwgViewerEngine {
         '正在初始化视图范围并呈现图纸...'
       );
       this.ensureModelSpaceActive();
+      const resolvedZStats = this.currentZStats as DwgZStats | null;
+      this.orientationController.resetForNewDrawing();
+      this.orientationController.setElevationMeta({
+        hasNonZeroZ: Boolean(resolvedZStats?.hasNonZeroZ),
+        has3dElevationInCache: this.currentHas3dElevation,
+      });
       this.configureInteractiveView();
       await this.fitToView();
+      if (sessionToken !== this.activeLoadToken) {
+        return false;
+      }
 
       const totalElapsedMs = this.tracker.getElapsedMs();
       this.tracker.finish();
@@ -1108,16 +1338,22 @@ export class DwgViewerEngine {
         versionLabel: headerInfo.versionLabel,
         sourceUrl,
         cacheInfo,
+        zStats: resolvedZStats || cacheInfo?.zStats,
+        has3dElevation: this.currentHas3dElevation,
       });
 
       void this.refreshCacheList();
       return true;
     } catch (err: any) {
+      // [11_agent_refactor Phase0] 过期加载失败不再覆盖当前活动图纸的进度状态与错误弹窗
+      if (sessionToken !== this.activeLoadToken) {
+        return false;
+      }
       this.tracker.error();
       this.callbacks.onError?.(err?.message || `解析 ${fileName} 失败`);
       return false;
     } finally {
-      this.converter.setPendingContext(null);
+      this.converter.clearPendingContext(sessionToken);
     }
   }
 
@@ -1128,7 +1364,8 @@ export class DwgViewerEngine {
   public async loadFromGzipCacheBuffer(
     fileName: string,
     gzBuffer: ArrayBuffer,
-    sourceUrl?: string
+    sourceUrl?: string,
+    inheritedLoadToken?: number
   ): Promise<boolean> {
     const docManager = AcApDocManager.tryGetInstance();
     if (!docManager || !this.converter) {
@@ -1136,6 +1373,8 @@ export class DwgViewerEngine {
       this.callbacks.onError?.('预览引擎尚未完成初始化');
       return false;
     }
+
+    const sessionToken = inheritedLoadToken ?? ++this.activeLoadToken;
 
     const gzSizeLabel = formatByteSize(gzBuffer.byteLength);
     this.tracker.start(gzSizeLabel, 'gzip_cache');
@@ -1147,25 +1386,43 @@ export class DwgViewerEngine {
 
     try {
       await this.releasePreviousSceneBeforeLoad();
+      if (sessionToken !== this.activeLoadToken) {
+        return false;
+      }
       const t0 = performance.now();
       const envelope = await decompressGzipToEnvelope(
         gzBuffer,
         (pct, detail) => {
-          this.tracker.setStage('WASM_DECODE', pct, detail);
+          if (sessionToken === this.activeLoadToken) {
+            this.tracker.setStage('WASM_DECODE', pct, detail);
+          }
         },
         this.memoryProfile
       );
+      if (sessionToken !== this.activeLoadToken) {
+        return false;
+      }
       const decompressMs = Math.max(1, Math.round(performance.now() - t0));
 
       const gzBytes = new Uint8Array(gzBuffer);
       const savedRecord = await saveImportedGzipCache(gzBytes, envelope);
+      if (sessionToken !== this.activeLoadToken) {
+        return false;
+      }
       this.currentFingerprint = savedRecord.fingerprint;
+      this.currentZStats =
+        savedRecord.zStats ||
+        envelope.zStats ||
+        (envelope.payload?.data?.zStats as DwgZStats | undefined) ||
+        null;
+      this.currentHas3dElevation =
+        savedRecord.has3dElevation ?? envelope.has3dElevation ?? envelope.__dwgCacheSchema !== 'v2';
 
       const cleanDwgName = normalizeDwgFileNameForConverter(
         envelope.fileName || fileName
       );
       const stubToken = `gzip_file_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
-      this.converter.registerStubPayload(stubToken, envelope.payload);
+      this.converter.registerStubPayload(stubToken, envelope.payload, sessionToken);
       const stubBuffer = createDwgStubBuffer(stubToken);
 
       this.tracker.setStage(
@@ -1174,11 +1431,6 @@ export class DwgViewerEngine {
         `缓存解压完成 (${decompressMs}ms)，正在加载图纸模型...`
       );
 
-      // =========================================================================
-      // 🛡️ 架构防卡死与防 OOM 核心配置 (DO NOT MODIFY / 严禁篡改):
-      // Gzip 缓存流式解压后注入 CAD 模型时，同样涉及数十万图元的批量解析与挂载，
-      // 必须开启 cooperativeYield 与自适应分片，防止手机端解压后注入阶段 OOM 闪退。
-      // =========================================================================
       const adaptiveChunkSize = calculateAdaptiveChunkSize(
         {
           byteLength: envelope.originalByteLength,
@@ -1186,17 +1438,23 @@ export class DwgViewerEngine {
         },
         this.memoryProfile
       );
+      const targetView = this.getTargetView(docManager);
 
       let ok: boolean;
       try {
-        ok = await docManager.openDocument(cleanDwgName, stubBuffer, {
-          mode: AcEdOpenMode.Read,
-          openViewMode: AcApOpenViewMode.Extents,
-          progressiveRendering: true,
-          cooperativeYield: true,
-          skipSpatialIndex: false,
-          minimumChunkSize: adaptiveChunkSize,
-        } as any);
+        ok = await docManager.openDocument(
+          cleanDwgName,
+          stubBuffer,
+          {
+            mode: AcEdOpenMode.Read,
+            openViewMode: AcApOpenViewMode.Extents,
+            progressiveRendering: true,
+            cooperativeYield: true,
+            skipSpatialIndex: false,
+            minimumChunkSize: adaptiveChunkSize,
+          } as any,
+          this.viewSlot === 'split' ? targetView : undefined
+        );
       } catch (openErr: any) {
         // 🛡️ 平滑降级 (AcTrScene No Layout Fallback):
         // 针对部分缺乏图纸空间或 modelSpaceBtrId 未完成映射的异常，若当前文档已就绪则平滑放行，避免阻断渲染
@@ -1209,6 +1467,9 @@ export class DwgViewerEngine {
         }
       }
 
+      if (sessionToken !== this.activeLoadToken) {
+        return false;
+      }
       if (!ok) {
         throw new Error(`无法从 Gzip 缓存文件 ${fileName} 构建图纸模型`);
       }
@@ -1219,8 +1480,16 @@ export class DwgViewerEngine {
         '正在初始化视图范围并呈现图纸...'
       );
       this.ensureModelSpaceActive();
+      this.orientationController.resetForNewDrawing();
+      this.orientationController.setElevationMeta({
+        hasNonZeroZ: Boolean(this.currentZStats?.hasNonZeroZ),
+        has3dElevationInCache: this.currentHas3dElevation,
+      });
       this.configureInteractiveView();
       await this.fitToView();
+      if (sessionToken !== this.activeLoadToken) {
+        return false;
+      }
 
       const totalElapsedMs = this.tracker.getElapsedMs();
       this.tracker.finish();
@@ -1238,6 +1507,8 @@ export class DwgViewerEngine {
         totalElapsedMs,
         entityCount: savedRecord.entityCount,
         layerCount: savedRecord.layerCount,
+        zStats: this.currentZStats || undefined,
+        has3dElevation: this.currentHas3dElevation,
       };
 
       this.callbacks.onLoaded?.({
@@ -1246,11 +1517,16 @@ export class DwgViewerEngine {
         versionLabel: savedRecord.versionLabel,
         sourceUrl,
         cacheInfo,
+        zStats: this.currentZStats || undefined,
+        has3dElevation: this.currentHas3dElevation,
       });
 
       void this.refreshCacheList();
       return true;
     } catch (err: any) {
+      if (sessionToken !== this.activeLoadToken) {
+        return false;
+      }
       this.tracker.error();
       this.callbacks.onError?.(
         err?.message || `解压或加载 Gzip 缓存文件 ${fileName} 失败`
@@ -1274,13 +1550,17 @@ export class DwgViewerEngine {
    * Opens a drawing directly from the local IndexedDB Gzip cache store by its fingerprint
    * without needing to re-upload or re-fetch the original .dwg file.
    */
-  public async loadFromCachedFingerprint(fingerprint: string): Promise<boolean> {
+  public async loadFromCachedFingerprint(
+    fingerprint: string,
+    inheritedLoadToken?: number
+  ): Promise<boolean> {
     const docManager = AcApDocManager.tryGetInstance();
     if (!docManager || !this.converter) {
       this.callbacks.onError?.('预览引擎尚未完成初始化');
       return false;
     }
 
+    const sessionToken = inheritedLoadToken ?? ++this.activeLoadToken;
     this.tracker.start('', 'gzip_cache');
     this.tracker.setStage(
       'WASM_DECODE',
@@ -1290,13 +1570,21 @@ export class DwgViewerEngine {
 
     try {
       await this.releasePreviousSceneBeforeLoad();
+      if (sessionToken !== this.activeLoadToken) {
+        return false;
+      }
       const hit = await getAndDecompressGzipCache(
         fingerprint,
         (pct, detail) => {
-          this.tracker.setStage('WASM_DECODE', pct, detail);
+          if (sessionToken === this.activeLoadToken) {
+            this.tracker.setStage('WASM_DECODE', pct, detail);
+          }
         },
         this.memoryProfile
       );
+      if (sessionToken !== this.activeLoadToken) {
+        return false;
+      }
       if (!hit || !hit.payload?.model) {
         throw new Error('该图纸缓存记录不存在或已过期');
       }
@@ -1305,6 +1593,8 @@ export class DwgViewerEngine {
       const decompressMs = hit.decompressMs;
       const hitLayer = hit.hitLayer;
       const payload = hit.payload;
+      const hitZStats = meta.zStats || (payload.data?.zStats as DwgZStats | undefined) || null;
+      const has3d = meta.has3dElevation ?? false;
 
       // =========================================================================
       // 🛡️ CRITICAL iOS JETSAM & WEBKIT GC SAFEGUARD (防 iPhone 闪退核心):
@@ -1315,13 +1605,19 @@ export class DwgViewerEngine {
       (hit as any).payload = null;
 
       this.currentFingerprint = meta.fingerprint;
+      this.currentZStats = hitZStats;
+      this.currentHas3dElevation = has3d;
       const cleanDwgName = normalizeDwgFileNameForConverter(meta.fileName);
-      const stubToken = `idb_hit_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
-      this.converter.registerStubPayload(stubToken, payload);
-      const stubBuffer = createDwgStubBuffer(stubToken);
 
       // Brief yield to allow GC to sweep transient allocations
       await new Promise((r) => setTimeout(r, 20));
+      if (sessionToken !== this.activeLoadToken) {
+        return false;
+      }
+
+      const stubToken = `idb_hit_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+      this.converter.registerStubPayload(stubToken, payload, sessionToken);
+      const stubBuffer = createDwgStubBuffer(stubToken);
 
       this.tracker.setStage(
         'ENTITY_CONVERSION',
@@ -1329,10 +1625,6 @@ export class DwgViewerEngine {
         `缓存解压完成 (${decompressMs}ms)，正在构建 ${meta.entityCount} 个图元...`
       );
 
-      // =========================================================================
-      // 🛡️ 架构防卡死与防 OOM 核心配置 (DO NOT MODIFY / 严禁篡改):
-      // 从本地/共享 IndexedDB 读取 Gzip 缓存反序列化注入时，必须开启协作式让出与自适应分片。
-      // =========================================================================
       const adaptiveChunkSize = calculateAdaptiveChunkSize(
         {
           byteLength: meta.originalByteLength,
@@ -1340,17 +1632,23 @@ export class DwgViewerEngine {
         },
         this.memoryProfile
       );
+      const targetView = this.getTargetView(docManager);
 
       let ok: boolean;
       try {
-        ok = await docManager.openDocument(cleanDwgName, stubBuffer, {
-          mode: AcEdOpenMode.Read,
-          openViewMode: AcApOpenViewMode.Extents,
-          progressiveRendering: true,
-          cooperativeYield: true,
-          skipSpatialIndex: false,
-          minimumChunkSize: adaptiveChunkSize,
-        } as any);
+        ok = await docManager.openDocument(
+          cleanDwgName,
+          stubBuffer,
+          {
+            mode: AcEdOpenMode.Read,
+            openViewMode: AcApOpenViewMode.Extents,
+            progressiveRendering: true,
+            cooperativeYield: true,
+            skipSpatialIndex: false,
+            minimumChunkSize: adaptiveChunkSize,
+          } as any,
+          this.viewSlot === 'split' ? targetView : undefined
+        );
       } catch (openErr: any) {
         // 🛡️ 平滑降级 (AcTrScene No Layout Fallback):
         // 针对部分缺乏图纸空间或 modelSpaceBtrId 未完成映射的异常，若当前文档已就绪则平滑放行，避免阻断渲染
@@ -1363,6 +1661,9 @@ export class DwgViewerEngine {
         }
       }
 
+      if (sessionToken !== this.activeLoadToken) {
+        return false;
+      }
       if (!ok) {
         throw new Error(`无法从缓存渲染图纸 ${cleanDwgName}`);
       }
@@ -1373,8 +1674,16 @@ export class DwgViewerEngine {
         '正在初始化视图范围并呈现图纸...'
       );
       this.ensureModelSpaceActive();
+      this.orientationController.resetForNewDrawing();
+      this.orientationController.setElevationMeta({
+        hasNonZeroZ: Boolean(this.currentZStats?.hasNonZeroZ),
+        has3dElevationInCache: this.currentHas3dElevation,
+      });
       this.configureInteractiveView();
       await this.fitToView();
+      if (sessionToken !== this.activeLoadToken) {
+        return false;
+      }
 
       const totalElapsedMs = this.tracker.getElapsedMs();
       this.tracker.finish();
@@ -1393,6 +1702,8 @@ export class DwgViewerEngine {
         totalElapsedMs,
         entityCount: meta.entityCount,
         layerCount: meta.layerCount,
+        zStats: this.currentZStats || undefined,
+        has3dElevation: this.currentHas3dElevation,
       };
 
       this.callbacks.onLoaded?.({
@@ -1400,11 +1711,16 @@ export class DwgViewerEngine {
         fileSizeLabel: formatByteSize(hit.meta.originalByteLength),
         versionLabel: hit.meta.versionLabel,
         cacheInfo,
+        zStats: this.currentZStats || undefined,
+        has3dElevation: this.currentHas3dElevation,
       });
 
       void this.refreshCacheList();
       return true;
     } catch (err: any) {
+      if (sessionToken !== this.activeLoadToken) {
+        return false;
+      }
       this.tracker.error();
       this.callbacks.onError?.(err?.message || '从图纸缓存加载失败');
       return false;
@@ -1513,7 +1829,7 @@ export class DwgViewerEngine {
     const docManager = AcApDocManager.tryGetInstance();
     if (!docManager) return;
     (window as any).__cadDocManager = docManager;
-    const view = docManager.curView;
+    const view = this.getTargetView(docManager);
     if (!view) return;
 
     this.applyClusterFraming(view);
@@ -1532,20 +1848,40 @@ export class DwgViewerEngine {
    * Schedules a one-time refit when background entity conversion completely drains.
    */
   private schedulePostConvertRefit(view: any): void {
+    // [11_agent_refactor Phase0] 保存并先清理既有 refit 定时器，防止连续切图时并发轮询误操作新视图
+    this.clearRefitTimer();
     let attempts = 0;
     const maxAttempts = 120; // 60 seconds (500ms intervals)
-    const checkInterval = setInterval(() => {
+    const timer = setInterval(() => {
       attempts++;
       if (!view || !view._scene) {
-        clearInterval(checkInterval);
+        this.clearRefitTimer();
         return;
       }
       const isProcessing = typeof view.isProcessingEntities === 'function' && view.isProcessingEntities();
       if (!isProcessing || attempts >= maxAttempts) {
-        clearInterval(checkInterval);
+        this.clearRefitTimer();
         this.applyClusterFraming(view);
       }
     }, 500);
+    this.refitIntervalId = timer;
+  }
+
+  /**
+   * [01_dwg_render Stage2] 无布局或无图层包围盒时的降级居中处理，并同步安全 Z 裁剪面防止高程被裁切。
+   */
+  private applyFallbackFramingAndClipping(view: any): boolean {
+    try {
+      view.zoomToFitDrawing?.();
+      this.orientationController.attachView(view);
+      this.orientationController.updateDrawingBounds({
+        minZ: this.currentZStats?.minZ ?? 0,
+        maxZ: this.currentZStats?.maxZ ?? 0,
+      });
+      return true;
+    } catch {
+      return false;
+    }
   }
 
   /**
@@ -1555,12 +1891,7 @@ export class DwgViewerEngine {
   private applyClusterFraming(view: any): boolean {
     const layout = view._scene?.activeLayout;
     if (!layout) {
-      try {
-        view.zoomToFitDrawing?.();
-        return true;
-      } catch {
-        return false;
-      }
+      return this.applyFallbackFramingAndClipping(view);
     }
 
     const layerBoxes: Array<{
@@ -1596,12 +1927,7 @@ export class DwgViewerEngine {
 
     // Fallback if no layer boxes exist yet
     if (layerBoxes.length === 0) {
-      try {
-        view.zoomToFitDrawing?.();
-        return true;
-      } catch {
-        return false;
-      }
+      return this.applyFallbackFramingAndClipping(view);
     }
 
     // 1. Calculate statistical medians across all layers
@@ -1668,6 +1994,22 @@ export class DwgViewerEngine {
           view._externallyFramedLayouts.add(btrId);
         }
       }
+      // [01_dwg_render Stage2] 注入动态三维包围盒并更新安全裁剪面，防止 Z=500~3000m 地形图与 CGCS2000 在 2D/3D 视角下被裁切
+      this.orientationController.attachView(view);
+      this.orientationController.updateDrawingBounds({
+        minX,
+        maxX,
+        minY,
+        maxY,
+        minZ: this.currentZStats?.minZ ?? 0,
+        maxZ: this.currentZStats?.maxZ ?? 0,
+      });
+      const curState = this.orientationController.getState();
+      if (curState.dimensionMode === '2d' && Math.abs(curState.planarRollDeg) > 1e-3) {
+        this.orientationController.setPlanarRoll(curState.planarRollDeg);
+      } else if (curState.dimensionMode === '3d') {
+        this.orientationController.applyControlsConfiguration();
+      }
       view._isDirty = true;
       return true;
     } catch {
@@ -1684,12 +2026,14 @@ export class DwgViewerEngine {
     const docManager = AcApDocManager.tryGetInstance();
     if (!docManager) return;
     (window as any).__cadDocManager = docManager;
-    const view = docManager.curView;
+    const view = this.getTargetView(docManager);
     if (!view) return;
 
     view.entitySelectionEnabled = true;
+    this.orientationController.attachView(view);
     // [09_viewport_interaction] 默认鼠标左键拖拽平移与空格抓手映射：默认模式设为平移漫游 (PAN = 1)
-    this.setViewMode('pan');
+    const curTool = this.orientationController.getState().interactiveTool;
+    this.setViewMode(curTool === 'select' ? 'select' : curTool);
     view.selectionBoxSize = 6;
 
     const hoverCtrl = (view as any)._hoverController;
@@ -1705,29 +2049,23 @@ export class DwgViewerEngine {
   }
 
   /**
-   * [09_viewport_interaction] 动态切换视口交互模式（平移漫游 vs 框选）
-   * @param mode 'pan' 为平移漫游模式 (AcEdViewMode.PAN = 1)，'select' 为框选模式 (AcEdViewMode.SELECTION = 0)
+   * [09_viewport_interaction + 01_dwg_render Stage2] 动态切换视口交互模式（平移漫游 / 框选 / 3D 轨道旋转）
    */
-  public setViewMode(mode: 'pan' | 'select'): void {
+  public setViewMode(mode: DwgInteractiveTool): void {
     const docManager = AcApDocManager.tryGetInstance();
     if (!docManager) return;
-    const view = docManager.curView;
+    const view = this.getTargetView(docManager);
     if (!view) return;
-    (view as any).mode = mode === 'pan' ? AcEdViewMode.PAN : AcEdViewMode.SELECTION;
 
-    // [09_viewport_interaction] 加固底层相机控制器鼠标映射，确保平移模式下左键与中键双通道平移
-    const activeLayoutView = (view as any).activeLayoutView;
-    const controls = activeLayoutView?._cameraControls || (view as any)._cameraControls;
-    if (controls && controls.mouseButtons) {
-      if (mode === 'pan') {
-        controls.mouseButtons.LEFT = 2; // THREE.MOUSE.PAN (2)
-        controls.mouseButtons.MIDDLE = 2; // THREE.MOUSE.PAN (2)
-      } else {
-        delete controls.mouseButtons.LEFT;
-        controls.mouseButtons.MIDDLE = 2;
-      }
-      controls.update?.();
+    // 当切换到 3D 轨道旋转工具且仍处于 2D 时，自动进入 3D 模式
+    if (mode === 'orbit' && this.orientationController.getState().dimensionMode !== '3d') {
+      this.orientationController.setDimensionMode('3d');
     }
+
+    // 底层 AcTrLayoutView.mode 仅识别 SELECTION / PAN，在赋值给 view.mode 后由 orientationController 覆写 OrbitControls 映射
+    (view as any).mode = mode === 'select' ? AcEdViewMode.SELECTION : AcEdViewMode.PAN;
+    this.orientationController.attachView(view);
+    this.orientationController.setInteractiveTool(mode);
   }
 
   /**
@@ -1736,8 +2074,61 @@ export class DwgViewerEngine {
   public isPanMode(): boolean {
     const docManager = AcApDocManager.tryGetInstance();
     if (!docManager) return true;
-    const view = docManager.curView;
+    const view = this.getTargetView(docManager);
     if (!view) return true;
     return (view as any).mode === AcEdViewMode.PAN;
+  }
+
+  // ==================== [01_dwg_render Stage2] 2D/3D 视角控制公开 API ====================
+
+  public getOrientationState(): DwgOrientationState {
+    return this.orientationController.getState();
+  }
+
+  public onOrientationChange(listener: (state: DwgOrientationState) => void): () => void {
+    return this.orientationController.subscribe(listener);
+  }
+
+  public setDimensionMode(mode: DwgDimensionMode): void {
+    const view = this.getTargetView();
+    if (view) this.orientationController.attachView(view);
+    this.orientationController.setDimensionMode(mode);
+    if (view) {
+      (view as any).mode =
+        this.orientationController.getState().interactiveTool === 'select'
+          ? AcEdViewMode.SELECTION
+          : AcEdViewMode.PAN;
+      this.orientationController.applyControlsConfiguration();
+    }
+  }
+
+  public setProjectionMode(mode: DwgProjectionMode): void {
+    const view = this.getTargetView();
+    if (view) this.orientationController.attachView(view);
+    this.orientationController.setProjectionMode(mode);
+  }
+
+  public rotate2dBy(deltaDeg: number): void {
+    const view = this.getTargetView();
+    if (view) this.orientationController.attachView(view);
+    this.orientationController.rotate2dBy(deltaDeg);
+  }
+
+  public setPlanarRoll(deg: number): void {
+    const view = this.getTargetView();
+    if (view) this.orientationController.attachView(view);
+    this.orientationController.setPlanarRoll(deg);
+  }
+
+  public setViewPreset(preset: DwgViewPreset): void {
+    const view = this.getTargetView();
+    if (view) this.orientationController.attachView(view);
+    this.orientationController.setViewPreset(preset);
+  }
+
+  public setFlattened2dPreview(flattened: boolean): void {
+    const view = this.getTargetView();
+    if (view) this.orientationController.attachView(view);
+    this.orientationController.setFlattened2dPreview(flattened);
   }
 }

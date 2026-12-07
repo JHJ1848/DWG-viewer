@@ -2,6 +2,7 @@ import {
   DWG_CACHE_SCHEMA_VERSION,
   DwgCacheEnvelope,
   DwgParseResultPayload,
+  DwgZStats,
   compressEnvelopeToGzip,
   decompressGzipToEnvelope,
   normalizeDwgFileNameForConverter,
@@ -32,6 +33,9 @@ export interface LocalGzipCacheMeta {
   updatedAt: number;
   /** Indicates whether this Gzip cache is stored in browser IndexedDB, server disk, or both */
   storageScope?: GzipCacheStorageScope;
+  /** [01_dwg_render Stage2] 三维高程可用标记与 Z 轴统计（v2 旧缓存为 false） */
+  has3dElevation?: boolean;
+  zStats?: DwgZStats;
 }
 
 export interface LocalGzipCacheRecord extends LocalGzipCacheMeta {
@@ -199,6 +203,7 @@ export async function saveDwgGzipCache(params: {
 }): Promise<LocalGzipCacheRecord> {
   const now = Date.now();
   const stats = summarizeDwgModel(params.payload.model);
+  const zStats = params.payload.data?.zStats as DwgZStats | undefined;
 
   const envelope: DwgCacheEnvelope = {
     __dwgCacheSchema: DWG_CACHE_SCHEMA_VERSION,
@@ -210,6 +215,8 @@ export async function saveDwgGzipCache(params: {
     wasmParseMs: params.wasmParseMs ?? 0,
     entityCount: stats.entityCount,
     layerCount: stats.layerCount,
+    zStats,
+    has3dElevation: true,
     payload: params.payload,
   };
 
@@ -229,6 +236,8 @@ export async function saveDwgGzipCache(params: {
     createdAt: now,
     updatedAt: now,
     storageScope: 'both',
+    has3dElevation: true,
+    zStats,
     gzBytes: compressed.gzBytes,
   };
 
@@ -273,6 +282,8 @@ export async function saveImportedGzipCache(
     createdAt: envelope.createdAt || now,
     updatedAt: now,
     storageScope: 'both',
+    has3dElevation: envelope.has3dElevation ?? envelope.__dwgCacheSchema !== 'v2',
+    zStats: envelope.zStats || (envelope.payload?.data?.zStats as DwgZStats | undefined),
     gzBytes,
   };
 
@@ -382,6 +393,8 @@ export async function getAndDecompressGzipCache(
             createdAt: Number(serverMeta.createdAt) || envelope.createdAt || now,
             updatedAt: now,
             storageScope: 'server-shared',
+            has3dElevation: envelope.has3dElevation ?? envelope.__dwgCacheSchema !== 'v2',
+            zStats: envelope.zStats || (envelope.payload?.data?.zStats as DwgZStats | undefined),
           };
           return {
             meta,
@@ -419,6 +432,8 @@ export async function getAndDecompressGzipCache(
     }
 
     const { gzBytes, ...meta } = record;
+    meta.has3dElevation = envelope.has3dElevation ?? envelope.__dwgCacheSchema !== 'v2';
+    meta.zStats = envelope.zStats || meta.zStats || (envelope.payload?.data?.zStats as DwgZStats | undefined);
     if (isRestricted) {
       (record as any).gzBytes = null;
     }

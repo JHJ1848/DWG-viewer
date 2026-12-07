@@ -232,31 +232,124 @@ function normalizeInlineMTextFontCodes(ent: any) {
   }
 }
 
-/**
+export interface DwgZStats {
+  minZ: number;
+  maxZ: number;
+  medianZ: number;
+  count: number;
+  hasNonZeroZ: boolean;
+  clampedBadPoints: number;
+}
 
- * Normalizes a parsed LibreDWG database for 2D CAD viewport rendering:
- * 1. Keeps non-plottable layers (plotFlag = 0, commonly used for coordinate grids,
- *    construction lines, and Defpoints) visible on screen just like AutoCAD's viewport.
- * 2. Flattens surveying/topographic Z elevations (e.g., contour lines at Z = 500m~3000m)
- *    to Z = 0 so Three.js OrthographicCamera (z=500, near=0.1, far=1000) never clips them.
- * 3. Maps LibreDWG LWPOLYLINE closed bit (512) to standard DXF closed bit (1).
- * 4. Prevents spline-control-only POLYLINE2D contour lines from being filtered to 0 vertices.
+const MAX_SAFE_ENGINEERING_Z = 1e9;
+
+/**
+ * [01_dwg_render Stage2] 仅清洗非有限值 (NaN/Infinity) 或超限异常飞点 (|z| > 1e9)，
+ * 保留真实三维高程与 Z 轴坐标，同时采集有限 Z 样本用于动态安全裁剪面计算。
  */
-function normalizeEntityList(entities: any[] | undefined) {
+function sanitizeZCoordinate(
+  rawValue: unknown,
+  zAccumulator: number[],
+  statsState: { clampedBadPoints: number }
+): number | undefined {
+  if (typeof rawValue !== 'number') return undefined;
+  if (!Number.isFinite(rawValue) || Math.abs(rawValue) > MAX_SAFE_ENGINEERING_Z) {
+    statsState.clampedBadPoints++;
+    return 0;
+  }
+  if (zAccumulator.length < 40000) {
+    zAccumulator.push(rawValue);
+  }
+  return rawValue;
+}
+
+function sanitizePointZ(
+  pt: any,
+  zAccumulator: number[],
+  statsState: { clampedBadPoints: number }
+): void {
+  if (!pt || typeof pt !== 'object') return;
+  if ('z' in pt && typeof pt.z === 'number') {
+    const cleaned = sanitizeZCoordinate(pt.z, zAccumulator, statsState);
+    if (cleaned !== undefined) pt.z = cleaned;
+  }
+}
+
+function computeZStats(
+  zSamples: number[],
+  minZ: number,
+  maxZ: number,
+  totalCount: number,
+  clampedBadPoints: number
+): DwgZStats {
+  if (totalCount === 0 || !Number.isFinite(minZ) || !Number.isFinite(maxZ)) {
+    return {
+      minZ: 0,
+      maxZ: 0,
+      medianZ: 0,
+      count: 0,
+      hasNonZeroZ: false,
+      clampedBadPoints,
+    };
+  }
+  const sorted = zSamples.slice().sort((a, b) => a - b);
+  const medianZ = sorted.length > 0 ? sorted[Math.floor(sorted.length / 2)] : 0;
+  const hasNonZeroZ = Math.abs(minZ) > 1e-4 || Math.abs(maxZ) > 1e-4;
+  return {
+    minZ,
+    maxZ,
+    medianZ,
+    count: totalCount,
+    hasNonZeroZ,
+    clampedBadPoints,
+  };
+}
+
+/**
+ * [01_dwg_render Stage2] 保留真实有限 Z 高程并维持所有历史 2D/文本/XData 优化：
+ * 1. Keeps non-plottable layers (plotFlag = 0) visible on screen.
+ * 2. Preserves finite Z elevations (e.g., 3D geometry & surveying contours) while clamping NaN/Infinity/|Z|>1e9 bad outliers.
+ * 3. Strips entity.xdata for memory/JSON efficiency.
+ * 4. Maps LibreDWG LWPOLYLINE closed bit (512) -> DXF closed bit (1) and repairs spline-control POLYLINE2D flags.
+ */
+function normalizeEntityList(
+  entities: any[] | undefined,
+  zAccumulator: number[],
+  extentsTracker: { minZ: number; maxZ: number; count: number; clampedBadPoints: number }
+) {
   if (!Array.isArray(entities)) return;
+
+  const trackZ = (raw: unknown): number | undefined => {
+    const cleaned = sanitizeZCoordinate(raw, zAccumulator, extentsTracker);
+    if (cleaned !== undefined) {
+      if (cleaned < extentsTracker.minZ) extentsTracker.minZ = cleaned;
+      if (cleaned > extentsTracker.maxZ) extentsTracker.maxZ = cleaned;
+      extentsTracker.count++;
+    }
+    return cleaned;
+  };
+
+  const trackPoint = (pt: any) => {
+    if (!pt || typeof pt !== 'object') return;
+    if ('z' in pt && typeof pt.z === 'number') {
+      const cleaned = trackZ(pt.z);
+      if (cleaned !== undefined) pt.z = cleaned;
+    }
+  };
+
   for (let i = 0; i < entities.length; i++) {
     const ent = entities[i];
     if (!ent || typeof ent !== 'object') continue;
 
     // Strip entity-level XData (Extended Data binary/handle blobs).
-    // AcDbLibreDwgConverter only copies entity.xdata for DXF export and never uses it for 2D WebGL rendering.
-    // Removing entity.xdata eliminates >60% of JSON bloat and BigInt/Uint8Array allocations on large drawings.
+    // AcDbLibreDwgConverter only copies entity.xdata for DXF export and never uses it for WebGL rendering.
     if ('xdata' in ent) {
       delete ent.xdata;
     }
 
     if (typeof ent.elevation === 'number') {
-      ent.elevation = 0;
+      const cleanedElev = trackZ(ent.elevation);
+      if (cleanedElev !== undefined) ent.elevation = cleanedElev;
     }
 
     switch (ent.type) {
@@ -284,26 +377,29 @@ function normalizeEntityList(entities: any[] | undefined) {
             if (!hasNonControl && typeof v.flag === 'number') {
               v.flag &= ~16;
             }
-            if (typeof v.z === 'number') v.z = 0;
-            if (v.point && typeof v.point.z === 'number') v.point.z = 0;
+            if (typeof v.z === 'number') {
+              const cleaned = trackZ(v.z);
+              if (cleaned !== undefined) v.z = cleaned;
+            }
+            if (v.point) trackPoint(v.point);
           }
         }
         break;
       }
       case 'LINE': {
-        if (ent.startPoint && typeof ent.startPoint.z === 'number') ent.startPoint.z = 0;
-        if (ent.endPoint && typeof ent.endPoint.z === 'number') ent.endPoint.z = 0;
+        trackPoint(ent.startPoint);
+        trackPoint(ent.endPoint);
         break;
       }
       case 'SPLINE': {
         if (Array.isArray(ent.controlPoints)) {
           for (const pt of ent.controlPoints) {
-            if (pt && typeof pt.z === 'number') pt.z = 0;
+            trackPoint(pt);
           }
         }
         if (Array.isArray(ent.fitPoints)) {
           for (const pt of ent.fitPoints) {
-            if (pt && typeof pt.z === 'number') pt.z = 0;
+            trackPoint(pt);
           }
         }
         break;
@@ -311,15 +407,16 @@ function normalizeEntityList(entities: any[] | undefined) {
       case 'ARC':
       case 'CIRCLE':
       case 'ELLIPSE': {
-        if (ent.center && typeof ent.center.z === 'number') ent.center.z = 0;
+        trackPoint(ent.center);
         break;
       }
       case 'INSERT': {
-        if (ent.insertionPoint && typeof ent.insertionPoint.z === 'number') {
-          ent.insertionPoint.z = 0;
-        }
+        trackPoint(ent.insertionPoint);
         if (Array.isArray(ent.attribs)) {
           for (const attr of ent.attribs) {
+            trackPoint(attr?.startPoint);
+            trackPoint(attr?.endPoint);
+            trackPoint(attr?.insertionPoint);
             normalizeInlineMTextFontCodes(attr);
           }
         }
@@ -333,26 +430,49 @@ function normalizeEntityList(entities: any[] | undefined) {
       }
       case 'TEXT':
       case 'MTEXT': {
-        if (ent.startPoint && typeof ent.startPoint.z === 'number') ent.startPoint.z = 0;
-        if (ent.endPoint && typeof ent.endPoint.z === 'number') ent.endPoint.z = 0;
-        if (ent.insertionPoint && typeof ent.insertionPoint.z === 'number') {
-          ent.insertionPoint.z = 0;
-        }
+        trackPoint(ent.startPoint);
+        trackPoint(ent.endPoint);
+        trackPoint(ent.insertionPoint);
         normalizeInlineMTextFontCodes(ent);
         break;
       }
       case 'POINT': {
-        if (ent.position && typeof ent.position.z === 'number') ent.position.z = 0;
+        trackPoint(ent.position);
         break;
       }
-      default:
+      case '3DFACE':
+      case 'SOLID':
+      case 'TRACE': {
+        trackPoint(ent.corner1);
+        trackPoint(ent.corner2);
+        trackPoint(ent.corner3);
+        trackPoint(ent.corner4);
         break;
+      }
+      case 'RAY':
+      case 'XLINE': {
+        trackPoint(ent.basePoint);
+        break;
+      }
+      default: {
+        // 兜底保留未知实体中已存在的有限 Z 字段采样（如 MESH/3DSOLID 锚点）
+        sanitizePointZ(ent.position, zAccumulator, extentsTracker);
+        break;
+      }
     }
   }
 }
 
-function normalizeDwgDatabaseFor2DPreview(db: any) {
-  if (!db || typeof db !== 'object') return;
+function normalizeDwgDatabase(db: any): DwgZStats {
+  const emptyStats: DwgZStats = {
+    minZ: 0,
+    maxZ: 0,
+    medianZ: 0,
+    count: 0,
+    hasNonZeroZ: false,
+    clampedBadPoints: 0,
+  };
+  if (!db || typeof db !== 'object') return emptyStats;
 
   // 1. Ensure non-plottable layers (plotFlag === 0) are still visible on screen
   const layerEntries = db.tables?.LAYER?.entries;
@@ -367,17 +487,21 @@ function normalizeDwgDatabaseFor2DPreview(db: any) {
   // 2. Normalize text styles: strip path/extension, fix bigfont hijacking, fallback to simplex
   normalizeStyleEntries(db.tables?.STYLE?.entries);
 
+  const zAccumulator: number[] = [];
+  const extentsTracker = {
+    minZ: Infinity,
+    maxZ: -Infinity,
+    count: 0,
+    clampedBadPoints: 0,
+  };
+
   // 3. Normalize Block table records and deduplicate top-level db.entities
-  // LibreDWG's convertEx populates ModelSpace entities into BOTH db.entities AND
-  // db.tables.BLOCK_RECORD.entries['*Model_Space'].entities, while AcDbLibreDwgConverter
-  // ONLY reads db.tables.BLOCK_RECORD.entries. Clearing db.entities when *Model_Space
-  // is present cuts serialized JSON & memory size in half (2x reduction).
   const blockEntries = db.tables?.BLOCK_RECORD?.entries;
   let hasModelSpaceBlockEntities = false;
   if (Array.isArray(blockEntries)) {
     for (const block of blockEntries) {
       if (block && Array.isArray(block.entities)) {
-        normalizeEntityList(block.entities);
+        normalizeEntityList(block.entities, zAccumulator, extentsTracker);
         const bName = String(block.name || '').toUpperCase();
         if (bName.includes('MODEL_SPACE') && block.entities.length > 0) {
           hasModelSpaceBlockEntities = true;
@@ -389,15 +513,27 @@ function normalizeDwgDatabaseFor2DPreview(db: any) {
   if (hasModelSpaceBlockEntities) {
     db.entities = [];
   } else {
-    normalizeEntityList(db.entities);
+    normalizeEntityList(db.entities, zAccumulator, extentsTracker);
   }
+
+  return computeZStats(
+    zAccumulator,
+    extentsTracker.minZ,
+    extentsTracker.maxZ,
+    extentsTracker.count,
+    extentsTracker.clampedBadPoints
+  );
 }
 
 let libreDwgInstancePromise: Promise<any> | null = null;
 
 function getLibreDwgInstance() {
   if (!libreDwgInstancePromise) {
-    libreDwgInstancePromise = LibreDwg.create('/wasm');
+    libreDwgInstancePromise = LibreDwg.create('/wasm').catch((err) => {
+      // [11_agent_refactor Phase0] 初始化失败时清空缓存的 Promise，避免单次加载抖动导致 Worker 永久不可用
+      libreDwgInstancePromise = null;
+      throw err;
+    });
   }
   return libreDwgInstancePromise;
 }
@@ -418,10 +554,14 @@ class AcDbLibreDwgParserWorker extends AcDbBaseWorker<ArrayBuffer, unknown> {
     const result = instance.convertEx(dwg);
     enrichStylesFromRawDwg(instance, dwg, result.database);
     instance.dwg_free(dwg);
-    normalizeDwgDatabaseFor2DPreview(result.database);
+    const zStats = normalizeDwgDatabase(result.database);
+    const statsData =
+      result.stats && typeof result.stats === 'object'
+        ? { ...result.stats, zStats }
+        : { zStats };
     return {
       model: result.database,
-      data: result.stats,
+      data: statsData,
     };
   }
 }

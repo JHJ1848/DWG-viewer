@@ -47,9 +47,12 @@ let tray = null;
 let isQuitting = false;
 let activeServerPort = 3000;
 let activeServerUrl = process.env.DWG_VIEWER_URL || `http://127.0.0.1:${activeServerPort}`;
+// [11_agent_refactor Phase0] 待派发的命令行/文件关联 DWG 路径（防止未定义 loadDwgPathInWindow 崩溃与刷新重开）
+let pendingCliDwgPath = null;
+const MAX_LOG_FILE_BYTES = 5 * 1024 * 1024;
 
 /**
- * 追加记录调试与运行日志到磁盘文件。
+ * 追加记录调试与运行日志到磁盘文件（超过 5MB 自动轮转为 .1 备份）。
  * @param {string} msg 日志内容
  * @param {any} [err] 错误对象
  */
@@ -62,6 +65,18 @@ function logToFile(msg, err = null) {
     }
     line += '\n';
     console.log(msg, err || '');
+    // [11_agent_refactor Phase0] 单文件日志达到 5MB 上限后自动滚动，防止长期运行膨胀占用磁盘
+    try {
+      if (fs.existsSync(LOG_FILE) && fs.statSync(LOG_FILE).size >= MAX_LOG_FILE_BYTES) {
+        const rotatedPath = `${LOG_FILE}.1`;
+        if (fs.existsSync(rotatedPath)) {
+          fs.unlinkSync(rotatedPath);
+        }
+        fs.renameSync(LOG_FILE, rotatedPath);
+      }
+    } catch {
+      // 忽略轮转异常，确保日志不阻断主逻辑
+    }
     fs.appendFileSync(LOG_FILE, line, 'utf-8');
   } catch {
     // 忽略日志写入异常
@@ -103,11 +118,7 @@ if (!gotTheLock) {
       const cliPath = extractCliDwgFilePath(commandLine);
       if (cliPath) {
         logToFile(`通过二次实例打开图纸: ${cliPath}`);
-        mainWindow.webContents.send('app:openDwgFile', {
-          filePath: cliPath,
-          fileName: path.basename(cliPath),
-          dir: path.dirname(cliPath),
-        });
+        dispatchOrQueueDwgPath(cliPath);
       }
     }
   });
@@ -145,8 +156,98 @@ async function startInProcessServer() {
   return activeServerUrl;
 }
 
+// [01_dwg_render Stage1] 与 src/shared/fileFormats.ts 对齐的桌面端受支持文件扩展名白名单
+const SUPPORTED_ELECTRON_COMPOUND_EXTS = ['.dwg.cache.gz', '.cache.gz', '.dwg.gz'];
+const SUPPORTED_ELECTRON_EXT_SET = new Set([
+  '.dwg', '.gz', '.pdf', '.docx', '.xlsx', '.csv', '.md', '.markdown',
+  '.txt', '.json', '.log', '.xml', '.yaml', '.yml', '.ini', '.ts', '.js', '.css', '.html',
+  '.glb', '.gltf', '.fbx', '.obj', '.stl',
+]);
+
+function isSupportedElectronFilePath(targetPath) {
+  const lower = String(targetPath || '').trim().toLowerCase();
+  if (!lower) return false;
+  if (SUPPORTED_ELECTRON_COMPOUND_EXTS.some((ext) => lower.endsWith(ext))) {
+    return true;
+  }
+  return SUPPORTED_ELECTRON_EXT_SET.has(path.extname(lower));
+}
+
+// [01_dwg_render Stage1] 与 src/shared/fileFormats.ts (canOverwriteSave: false) 及 server.ts 保持一致：禁止原路径覆写 CAD/缓存与 FBX 文件
+const OVERWRITE_FORBIDDEN_ELECTRON_EXTS = new Set(['.dwg', '.gz', '.fbx']);
+
+function isOverwriteForbiddenElectronPath(targetPath) {
+  const baseLower = path.basename(String(targetPath || '').trim()).toLowerCase();
+  if (!baseLower) return true;
+  if (SUPPORTED_ELECTRON_COMPOUND_EXTS.some((ext) => baseLower.endsWith(ext))) {
+    return true;
+  }
+  return OVERWRITE_FORBIDDEN_ELECTRON_EXTS.has(path.extname(baseLower));
+}
+
+function getElectronFileDialogFilters() {
+  return [
+    {
+      name: '所有支持的文件 (CAD / 办公 / 文本 / 3D)',
+      extensions: [
+        'dwg', 'gz', 'pdf', 'docx', 'xlsx', 'csv', 'md', 'markdown',
+        'txt', 'json', 'log', 'xml', 'yaml', 'yml', 'ini', 'ts', 'js', 'css', 'html',
+        'glb', 'gltf', 'fbx', 'obj', 'stl',
+      ],
+    },
+    { name: 'CAD 图纸与缓存文件', extensions: ['dwg', 'gz'] },
+    { name: '办公文档 (PDF / Word / Excel)', extensions: ['pdf', 'docx', 'xlsx', 'csv'] },
+    { name: '文本与 Markdown', extensions: ['md', 'markdown', 'txt', 'json', 'log', 'xml', 'yaml', 'yml'] },
+    { name: '三维模型 (GLB / FBX / OBJ / STL)', extensions: ['glb', 'gltf', 'fbx', 'obj', 'stl'] },
+    { name: '所有文件', extensions: ['*'] },
+  ];
+}
+
+let electronTmpSeq = 0;
+
 /**
- * 解析命令行启动参数中携带的 .dwg 或 .dwg.cache.gz 文件路径。
+ * [01_dwg_render Stage1] 异步写入同目录 .tmp 临时文件后原子 rename 覆盖目标文件，异常时自动清理 .tmp。
+ */
+async function writeFileAtomically(targetPath, nodeBuffer) {
+  const dir = path.dirname(targetPath);
+  const base = path.basename(targetPath);
+  const tmpPath = path.join(dir, `.tmp.${base}.${process.pid}.${Date.now()}.${++electronTmpSeq}`);
+  try {
+    await fs.promises.writeFile(tmpPath, nodeBuffer);
+    await fs.promises.rename(tmpPath, targetPath);
+    return await fs.promises.stat(targetPath);
+  } catch (err) {
+    try {
+      if (fs.existsSync(tmpPath)) await fs.promises.unlink(tmpPath);
+    } catch {
+      // ignore cleanup failure
+    }
+    throw err;
+  }
+}
+
+/**
+ * 安全派发命令行或二次唤醒传入的受支持文件路径：若窗口仍在加载则入队等待 did-finish-load，否则直接发送。
+ * [01_dwg_render Stage1] 同步派发 app:openFile 与向下兼容的 app:openDwgFile。
+ * @param {string | null} filePath 本地文件绝对路径
+ */
+function dispatchOrQueueDwgPath(filePath) {
+  if (!filePath) return;
+  if (mainWindow && !mainWindow.isDestroyed() && !mainWindow.webContents.isLoading()) {
+    const payload = {
+      filePath,
+      fileName: path.basename(filePath),
+      dir: path.dirname(filePath),
+    };
+    mainWindow.webContents.send('app:openDwgFile', payload);
+    mainWindow.webContents.send('app:openFile', payload);
+    return;
+  }
+  pendingCliDwgPath = filePath;
+}
+
+/**
+ * 解析命令行启动参数中携带的受支持本地文件路径（涵盖 DWG/缓存/PDF/Office/文本/3D）。
  * @param {string[]} argv 命令行参数数组
  * @returns {string | null} 解析出的合法本地文件绝对路径
  */
@@ -157,13 +258,7 @@ function extractCliDwgFilePath(argv) {
     const cleanArg = rawArg.trim().replace(/^["']|["']$/g, '');
     if (cleanArg.startsWith('-') || cleanArg.startsWith('--')) continue;
 
-    const lower = cleanArg.toLowerCase();
-    if (
-      lower.endsWith('.dwg') ||
-      lower.endsWith('.dwg.cache.gz') ||
-      lower.endsWith('.cache.gz') ||
-      lower.endsWith('.dwg.gz')
-    ) {
+    if (isSupportedElectronFilePath(cleanArg)) {
       try {
         const resolved = path.resolve(cleanArg);
         if (fs.existsSync(resolved) && fs.statSync(resolved).isFile()) {
@@ -176,6 +271,8 @@ function extractCliDwgFilePath(argv) {
   }
   return null;
 }
+
+const extractCliFilePath = extractCliDwgFilePath;
 
 /**
  * 拦截本地 file:// 静态页面向 /api/ 与 /samples/ 发起的请求，
@@ -296,28 +393,31 @@ function createMainWindow() {
   });
 
   const cliDwgPath = extractCliDwgFilePath(process.argv);
+  if (cliDwgPath) {
+    pendingCliDwgPath = cliDwgPath;
+  }
 
-  // 页面载入完成事件：安全派发命令行图纸通知
+  // 页面载入完成事件：安全消费并清空待派发命令行文件，避免页面刷新重复触发
   mainWindow.webContents.on('did-finish-load', () => {
     logToFile('页面载入完成 (did-finish-load)');
-    if (cliDwgPath) {
-      logToFile(`通过 did-finish-load 派发命令行图纸: ${cliDwgPath}`);
-      mainWindow.webContents.send('app:openDwgFile', {
-        filePath: cliDwgPath,
-        fileName: path.basename(cliDwgPath),
-        dir: path.dirname(cliDwgPath),
-      });
+    if (pendingCliDwgPath) {
+      const targetPath = pendingCliDwgPath;
+      pendingCliDwgPath = null;
+      logToFile(`通过 did-finish-load 派发命令行文件: ${targetPath}`);
+      const payload = {
+        filePath: targetPath,
+        fileName: path.basename(targetPath),
+        dir: path.dirname(targetPath),
+      };
+      mainWindow.webContents.send('app:openDwgFile', payload);
+      mainWindow.webContents.send('app:openFile', payload);
     }
   });
 
-  // 主窗口优先采用 loadURL(activeServerUrl) 纯同源 HTTP 模式，从根本上根除 file:/// 下 Failed to fetch 故障
+  // [11_agent_refactor Phase0] 移除未定义的 loadDwgPathInWindow 调用，统一采用同源 HTTP 载入并由 did-finish-load 派发文件事件
   if (activeServerUrl) {
-    if (cliDwgPath) {
-      loadDwgPathInWindow(mainWindow, cliDwgPath);
-    } else {
-      logToFile(`主窗口载入本地服务 HTTP 根路径 (同源无跨域): ${activeServerUrl}`);
-      void mainWindow.loadURL(activeServerUrl);
-    }
+    logToFile(`主窗口载入本地服务 HTTP 根路径 (同源无跨域): ${activeServerUrl}`);
+    void mainWindow.loadURL(activeServerUrl);
   } else if (fs.existsSync(distIndexPath)) {
     logToFile(`本地服务未就绪，降级使用 loadFile 兜底呈现: ${distIndexPath}`);
     void mainWindow.loadFile(distIndexPath);
@@ -412,7 +512,7 @@ function createTray() {
   });
 }
 
-// IPC 1: 打开 Windows 原生文件选择框读取 .dwg 或 .dwg.cache.gz
+// IPC 1: 打开 Windows 原生文件选择框读取 .dwg 或 .dwg.cache.gz (保留旧通道向后兼容)
 ipcMain.handle('dialog:openDwgFile', async () => {
   const result = await dialog.showOpenDialog(mainWindow, {
     title: '选择 AutoCAD DWG 图纸或 Gzip 缓存文件',
@@ -429,20 +529,146 @@ ipcMain.handle('dialog:openDwgFile', async () => {
 
   const filePath = result.filePaths[0];
   const fileName = path.basename(filePath);
-  const buffer = fs.readFileSync(filePath);
+  // [11_agent_refactor Phase0] 改用异步文件读取，避免打开数十 MB 大图时阻塞 Electron 主进程事件循环
+  const [buffer, stat] = await Promise.all([
+    fs.promises.readFile(filePath),
+    fs.promises.stat(filePath),
+  ]);
   return {
     filePath,
     fileName,
     dirPath: path.dirname(filePath),
     byteLength: buffer.byteLength,
+    mtimeMs: stat.mtimeMs,
     buffer: buffer.buffer.slice(buffer.byteOffset, buffer.byteOffset + buffer.byteLength),
   };
+});
+
+// IPC 1b [01_dwg_render Stage1]: 多格式多选原生打开对话框 (CAD / PDF / Word / Excel / 文本 / MD / 3D)
+ipcMain.handle('dialog:openFile', async (_event, options = {}) => {
+  const allowMulti = options?.multiSelections !== false;
+  const result = await dialog.showOpenDialog(mainWindow, {
+    title: options?.title || '打开本地文件',
+    properties: allowMulti ? ['openFile', 'multiSelections'] : ['openFile'],
+    filters: Array.isArray(options?.filters) && options.filters.length > 0
+      ? options.filters
+      : getElectronFileDialogFilters(),
+  });
+
+  if (result.canceled || !result.filePaths || result.filePaths.length === 0) {
+    return null;
+  }
+
+  const opened = [];
+  for (const filePath of result.filePaths) {
+    const [buffer, stat] = await Promise.all([
+      fs.promises.readFile(filePath),
+      fs.promises.stat(filePath),
+    ]);
+    opened.push({
+      filePath,
+      fileName: path.basename(filePath),
+      dirPath: path.dirname(filePath),
+      byteLength: buffer.byteLength,
+      mtimeMs: stat.mtimeMs,
+      buffer: buffer.buffer.slice(buffer.byteOffset, buffer.byteOffset + buffer.byteLength),
+    });
+  }
+  return opened;
+});
+
+// IPC 1c [01_dwg_render Stage1]: 本地已打开文件原路径安全原子覆盖保存（含 expectedMtimeMs 乐观锁）
+ipcMain.handle('file:saveDirect', async (_event, payload) => {
+  try {
+    const rawPath = String(payload?.filePath || '').trim();
+    if (!rawPath) {
+      return { ok: false, error: '缺少目标文件路径' };
+    }
+    const targetPath = path.resolve(rawPath);
+    if (!isSupportedElectronFilePath(targetPath)) {
+      return { ok: false, error: `不支持写入该文件类型: ${path.basename(targetPath)}` };
+    }
+    if (isOverwriteForbiddenElectronPath(targetPath)) {
+      return { ok: false, error: `${path.basename(targetPath)} 暂不支持直接覆写原文件，请使用另存为导出` };
+    }
+    if (!payload?.buffer) {
+      return { ok: false, error: '缺少待写入的文件数据' };
+    }
+
+    const expectedMtimeMs = payload?.expectedMtimeMs;
+    if (typeof expectedMtimeMs === 'number' && Number.isFinite(expectedMtimeMs)) {
+      if (!fs.existsSync(targetPath) || !fs.statSync(targetPath).isFile()) {
+        return { ok: false, conflict: true, error: '原文件已被删除或移动，无法直接覆盖', currentMtimeMs: null };
+      }
+      const curStat = await fs.promises.stat(targetPath);
+      if (Math.abs(curStat.mtimeMs - expectedMtimeMs) > 1) {
+        return {
+          ok: false,
+          conflict: true,
+          error: '文件已被其他程序修改，请另存为新副本',
+          currentMtimeMs: curStat.mtimeMs,
+        };
+      }
+    }
+
+    const nodeBuffer = Buffer.from(payload.buffer);
+    const nextStat = await writeFileAtomically(targetPath, nodeBuffer);
+    return {
+      ok: true,
+      filePath: targetPath,
+      fileName: path.basename(targetPath),
+      dirPath: path.dirname(targetPath),
+      byteLength: nodeBuffer.byteLength,
+      mtimeMs: nextStat.mtimeMs,
+    };
+  } catch (err) {
+    return { ok: false, error: err?.message || '保存本地文件失败' };
+  }
+});
+
+// IPC 1d [01_dwg_render Stage1]: 原生「另存为」对话框并原子落盘
+ipcMain.handle('file:saveAsDialog', async (_event, payload) => {
+  try {
+    const defaultFileName = String(payload?.defaultFileName || 'untitled.txt').trim();
+    const filters =
+      Array.isArray(payload?.filters) && payload.filters.length > 0
+        ? payload.filters
+        : getElectronFileDialogFilters();
+    const result = await dialog.showSaveDialog(mainWindow, {
+      title: payload?.title || '另存为',
+      defaultPath: defaultFileName,
+      filters,
+    });
+    if (result.canceled || !result.filePath) {
+      return { ok: false, canceled: true };
+    }
+    const targetPath = path.resolve(result.filePath);
+    if (!isSupportedElectronFilePath(targetPath)) {
+      return { ok: false, error: `不支持保存为该扩展名: ${path.basename(targetPath)}` };
+    }
+    if (!payload?.buffer) {
+      return { ok: false, error: '缺少待写入的文件数据' };
+    }
+
+    const nodeBuffer = Buffer.from(payload.buffer);
+    const nextStat = await writeFileAtomically(targetPath, nodeBuffer);
+    return {
+      ok: true,
+      filePath: targetPath,
+      fileName: path.basename(targetPath),
+      dirPath: path.dirname(targetPath),
+      byteLength: nodeBuffer.byteLength,
+      mtimeMs: nextStat.mtimeMs,
+    };
+  } catch (err) {
+    return { ok: false, error: err?.message || '另存为文件失败' };
+  }
 });
 
 // IPC 2: 打开 Windows 原生文件夹选择框切换自定义工作区目录
 ipcMain.handle('dialog:selectDirectory', async () => {
   const result = await dialog.showOpenDialog(mainWindow, {
-    title: '选择 DWG 图纸工作区文件夹',
+    title: '选择文件工作区文件夹',
     properties: ['openDirectory'],
   });
 

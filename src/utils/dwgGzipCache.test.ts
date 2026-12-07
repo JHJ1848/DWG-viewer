@@ -217,3 +217,73 @@ test('decompressGzipToEnvelope supports ReadableStream<Uint8Array> and byte-leve
   );
   assert.equal(restored.payload.model.entities[4199].handle, BigInt(104199));
 });
+
+test('[01_dwg_render Stage2] v3 zStats round-trips cleanly and v2 legacy cache stays backward-compatible', async () => {
+  assert.equal(DWG_CACHE_SCHEMA_VERSION, 'v3');
+  assert.equal(isGzipCacheFile('site.dwg.v3.cache.gz'), true);
+  assert.equal(normalizeDwgFileNameForConverter('site.dwg.v3.cache.gz'), 'site.dwg');
+
+  const v3Envelope: DwgCacheEnvelope = {
+    __dwgCacheSchema: 'v3',
+    fileName: 'terrain.dwg',
+    fingerprint: 'dwg_v3_1024_a_b',
+    originalByteLength: 1024,
+    createdAt: 1710000000000,
+    entityCount: 2,
+    layerCount: 1,
+    has3dElevation: true,
+    zStats: {
+      minZ: 512.4,
+      maxZ: 2890.75,
+      medianZ: 1200.0,
+      count: 24,
+      hasNonZeroZ: true,
+    },
+    payload: {
+      model: {
+        entities: [
+          { type: 'LINE', startPoint: { x: 0, y: 0, z: 512.4 }, endPoint: { x: 10, y: 0, z: 2890.75 } },
+        ],
+      },
+      data: {
+        zStats: {
+          minZ: 512.4,
+          maxZ: 2890.75,
+          medianZ: 1200.0,
+          count: 24,
+          hasNonZeroZ: true,
+        },
+      },
+    },
+  };
+
+  const v3Gz = await compressEnvelopeToGzip(v3Envelope);
+  const v3Restored = await decompressGzipToEnvelope(v3Gz.gzBytes);
+  assert.equal(v3Restored.__dwgCacheSchema, 'v3');
+  assert.equal(v3Restored.has3dElevation, true);
+  assert.deepEqual(v3Restored.zStats, v3Envelope.zStats);
+  assert.equal(v3Restored.payload.model.entities[0].endPoint.z, 2890.75);
+
+  // Legacy v2 cache envelope must still decompress cleanly without throwing and mark has3dElevation = false
+  const legacyV2Envelope: DwgCacheEnvelope = {
+    __dwgCacheSchema: 'v2',
+    fileName: 'legacy-2d.dwg',
+    fingerprint: 'dwg_v2_2048_c_d',
+    originalByteLength: 2048,
+    createdAt: 1700000000000,
+    entityCount: 1,
+    layerCount: 1,
+    payload: {
+      model: {
+        entities: [{ type: 'LINE', startPoint: { x: 0, y: 0, z: 0 }, endPoint: { x: 10, y: 10, z: 0 } }],
+      },
+      data: {},
+    },
+  };
+
+  const v2Gz = await compressEnvelopeToGzip(legacyV2Envelope);
+  const v2Restored = await decompressGzipToEnvelope(v2Gz.gzBytes);
+  assert.equal(v2Restored.__dwgCacheSchema, 'v2');
+  assert.equal(v2Restored.has3dElevation, false);
+  assert.equal(v2Restored.fileName, 'legacy-2d.dwg');
+});

@@ -99,6 +99,13 @@ export function detectGpuHardware(): GpuHardwareInfo {
   const maxTextureSize = gl.getParameter(gl.MAX_TEXTURE_SIZE) || 2048;
   const maxVertexAttribs = gl.getParameter(gl.MAX_VERTEX_ATTRIBS) || 8;
 
+  // [11_agent_refactor Phase0] 探测完立即主动释放临时 WebGL 上下文，避免占用 iOS/浏览器宝贵的上下文配额
+  try {
+    gl.getExtension('WEBGL_lose_context')?.loseContext();
+  } catch {
+    // 忽略上下文主动销毁异常
+  }
+
   // 3. Classify GPU Tier
   const lower = (unmaskedRenderer + ' ' + unmaskedVendor).toLowerCase();
   let gpuTier: GpuTier = 'unknown';

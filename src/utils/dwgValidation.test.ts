@@ -2,7 +2,9 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   validateDwgFileName,
+  validateSupportedFileName,
   inspectDwgHeader,
+  inspectFileMagicHeader,
   formatByteSize,
   extractFileNameFromUrl,
   resolveMinioDwgUrl,
@@ -81,6 +83,31 @@ test('resolveMinioDwgUrl normalizes relative paths, MinIO console URLs, and S3 d
     resolveMinioDwgUrl('/api/minio/stream?path=drawings%2Fdwg%2F01.dwg'),
     '/api/minio/stream?path=drawings%2Fdwg%2F01.dwg'
   );
+});
+
+test('[01_dwg_render Stage1] validateSupportedFileName and multi-format URL helpers preserve non-DWG extensions', () => {
+  assert.equal(validateSupportedFileName('report.pdf').valid, true);
+  assert.equal(validateSupportedFileName('sheet.xlsx').category, 'excel');
+  assert.equal(validateSupportedFileName('scene.glb').category, 'model3d');
+  assert.equal(validateSupportedFileName('readme.md').category, 'markdown');
+  assert.equal(validateSupportedFileName('virus.exe').valid, false);
+
+  assert.equal(
+    extractFileNameFromUrl('/api/minio/stream?path=docs%2Fspec.docx'),
+    'spec.docx'
+  );
+  assert.equal(
+    resolveMinioDwgUrl('docs/models/plant.glb'),
+    '/api/minio/stream?path=docs%2Fmodels%2Fplant.glb'
+  );
+
+  const pdfInspect = inspectFileMagicHeader('report.pdf', new Uint8Array([0x25, 0x50, 0x44, 0x46]));
+  assert.equal(pdfInspect.category, 'pdf');
+  assert.equal(pdfInspect.matchesDeclaredType, true);
+
+  const mismatch = inspectFileMagicHeader('fake.pdf', new Uint8Array([0x41, 0x43, 0x31, 0x30]));
+  assert.equal(mismatch.category, 'cad');
+  assert.equal(mismatch.matchesDeclaredType, false);
 });
 
 

@@ -1,9 +1,19 @@
 import { formatByteSize } from './dwgValidation';
 import { getDeviceMemoryProfile, DeviceMemoryProfile } from './deviceProfile';
 
-export const DWG_CACHE_SCHEMA_VERSION = 'v2';
+// [01_dwg_render Stage2] 升级缓存 Schema 版本至 v3：保留有限 Z 高程与 zStats 统计（同时向下兼容读取 v2 平面缓存）
+export const DWG_CACHE_SCHEMA_VERSION = 'v3';
 
 const STUB_MAGIC_PREFIX = 'AC1027__GZIP_STUB__:';
+
+export interface DwgZStats {
+  minZ: number;
+  maxZ: number;
+  medianZ: number;
+  count: number;
+  hasNonZeroZ: boolean;
+  clampedBadPoints?: number;
+}
 
 export interface DwgParseResultPayload<TModel = any> {
   model: TModel;
@@ -20,6 +30,10 @@ export interface DwgCacheEnvelope<TModel = any> {
   wasmParseMs?: number;
   entityCount: number;
   layerCount: number;
+  /** [01_dwg_render Stage2] 图元 Z 轴高程范围与中位数统计 */
+  zStats?: DwgZStats;
+  /** [01_dwg_render Stage2] 是否包含三维高程数据；历史 v2 平面缓存默认为 false */
+  has3dElevation?: boolean;
   payload: DwgParseResultPayload<TModel>;
 }
 
@@ -398,7 +412,20 @@ export function deserializeDwgCacheEnvelope(jsonStr: string): DwgCacheEnvelope {
 
   const parsed = parseJsonLineWithReviver(jsonStr);
   if (parsed && typeof parsed === 'object' && parsed.__dwgCacheSchema && parsed.payload) {
-    return parsed as DwgCacheEnvelope;
+    const env = parsed as DwgCacheEnvelope;
+    // [01_dwg_render Stage2] 兼容历史 v2 与当前 v3 缓存：v2 平面快照默认标记 has3dElevation = false
+    if (typeof env.has3dElevation !== 'boolean') {
+      const schemaLower = String(env.__dwgCacheSchema || '').toLowerCase();
+      if (schemaLower === 'v2' || schemaLower === 'v1') {
+        env.has3dElevation = Boolean(env.zStats?.hasNonZeroZ);
+      } else {
+        env.has3dElevation = true;
+      }
+    }
+    if (!env.zStats && env.payload?.data?.zStats) {
+      env.zStats = env.payload.data.zStats as DwgZStats;
+    }
+    return env;
   }
   // Compatibility fallback if raw { model, data } was serialized directly
   const payload: DwgParseResultPayload =
@@ -414,6 +441,8 @@ export function deserializeDwgCacheEnvelope(jsonStr: string): DwgCacheEnvelope {
     createdAt: Date.now(),
     entityCount: stats.entityCount,
     layerCount: stats.layerCount,
+    zStats: payload.data?.zStats as DwgZStats | undefined,
+    has3dElevation: Boolean(payload.data?.zStats),
     payload,
   };
 }

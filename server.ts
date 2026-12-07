@@ -6,6 +6,12 @@ import https from 'https';
 import os from 'os';
 import path from 'path';
 import { fileURLToPath } from 'url';
+// [01_dwg_render Stage1] 引入共享文件格式注册中心（零 DOM / 纯 TS），确保前后端格式白名单与 MIME 唯一一致
+import {
+  detectFileFormat,
+  type FileCategory,
+  getMimeType,
+} from './src/shared/fileFormats.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -91,6 +97,9 @@ export interface MinioRemoteFileItem {
   size: number;
   sizeLabel: string;
   lastModified: string;
+  // [01_dwg_render Stage1] 扩展多格式分类与后缀元数据（可选，保持向后兼容）
+  category?: FileCategory;
+  ext?: string;
 }
 
 export interface ServerGzipCacheMeta {
@@ -114,6 +123,11 @@ export interface SampleFileItem {
   size: number;
   sizeLabel: string;
   workspaceDir?: string;
+  // [01_dwg_render Stage1] 扩展多格式分类、修饰时间与可编辑标识
+  category?: FileCategory;
+  ext?: string;
+  mtimeMs?: number;
+  editable?: boolean;
 }
 
 export interface DwgViewerUserConfig {
@@ -314,12 +328,12 @@ function parseS3ListXml(xml: string, bucket: string): MinioRemoteFileItem[] {
     const size = sizeMatch ? Number(sizeMatch[1]) : 0;
     const lastModified = modifiedMatch ? modifiedMatch[1].trim() : '';
 
-    // Skip folder placeholder keys or non-DWG/Gzip objects
-    const lower = key.toLowerCase();
-    if (
-      key.endsWith('/') ||
-      (!lower.endsWith('.dwg') && !lower.endsWith('.dwg.gz') && !lower.endsWith('.cache.gz'))
-    ) {
+    // [01_dwg_render Stage1] 放宽至共享白名单内全部受支持办公/3D/CAD 格式（严格保持 MinIO 只读代理）
+    if (key.endsWith('/')) {
+      continue;
+    }
+    const fmt = detectFileFormat(key);
+    if (!fmt) {
       continue;
     }
 
@@ -336,10 +350,12 @@ function parseS3ListXml(xml: string, bucket: string): MinioRemoteFileItem[] {
       size,
       sizeLabel: formatFileSizeLabel(size),
       lastModified,
+      category: fmt.category,
+      ext: fmt.ext,
     });
   }
 
-  // Sort by file size ascending so lightweight drawings appear first
+  // Sort by file size ascending so lightweight files appear first
   items.sort((a, b) => a.size - b.size);
   return items;
 }
@@ -415,13 +431,41 @@ function readServerCacheIndex(): Record<string, ServerGzipCacheMeta> {
   return {};
 }
 
-function writeServerCacheIndex(index: Record<string, ServerGzipCacheMeta>): void {
-  ensureCacheDir();
-  try {
-    fs.writeFileSync(INDEX_FILE, JSON.stringify(index, null, 2), 'utf-8');
-  } catch (err) {
-    console.warn('[ServerGzipCache] Failed to write index.json:', err);
-  }
+// [11_agent_refactor Phase0] 串行写队列 + 单调序号临时文件原子替换，防止同毫秒命名碰撞与并发写损坏 index.json
+let cacheIndexWriteChain: Promise<void> = Promise.resolve();
+let cacheTmpSeq = 0;
+
+function enqueueServerCacheOp<T>(op: () => Promise<T>): Promise<T> {
+  const task = cacheIndexWriteChain.then(op);
+  cacheIndexWriteChain = task.then(
+    () => undefined,
+    (err) => {
+      console.warn('[ServerGzipCache] Serialized cache operation failed:', err);
+    }
+  );
+  return task;
+}
+
+function enqueueServerCacheIndexUpdate(
+  mutator: (index: Record<string, ServerGzipCacheMeta>) => void
+): Promise<void> {
+  return enqueueServerCacheOp(async () => {
+    ensureCacheDir();
+    const index = readServerCacheIndex();
+    mutator(index);
+    const tmpFile = `${INDEX_FILE}.tmp.${process.pid}.${Date.now()}.${++cacheTmpSeq}`;
+    try {
+      await fs.promises.writeFile(tmpFile, JSON.stringify(index, null, 2), 'utf-8');
+      await fs.promises.rename(tmpFile, INDEX_FILE);
+    } catch (err) {
+      try {
+        if (fs.existsSync(tmpFile)) await fs.promises.unlink(tmpFile);
+      } catch {
+        // ignore
+      }
+      throw err;
+    }
+  });
 }
 
 /**
@@ -636,9 +680,86 @@ function writeUserLightweightConfig(config: DwgViewerUserConfig): void {
 }
 
 /**
- * 扫描指定工作区目录下的所有 `.dwg` / `.dwg.gz` / `.cache.gz` 文件。
+ * [01_dwg_render Stage1] 校验目标文件物理路径严格落于指定目录边界内（防路径穿越与符号溢出）。
  */
-function scanWorkspaceDwgFiles(targetDir: string): SampleFileItem[] {
+function isPathWithinDirectory(targetPath: string, dirPath: string): boolean {
+  const resolvedDir = path.resolve(dirPath);
+  const resolvedTarget = path.resolve(targetPath);
+  const dirWithSep = resolvedDir.endsWith(path.sep) ? resolvedDir : `${resolvedDir}${path.sep}`;
+  if (process.platform === 'win32') {
+    return resolvedTarget.toLowerCase().startsWith(dirWithSep.toLowerCase());
+  }
+  return resolvedTarget.startsWith(dirWithSep);
+}
+
+let workspaceTmpSeq = 0;
+
+/**
+ * [01_dwg_render Stage1] 同目录临时文件异步写盘并原子 rename 替换目标文件，异常时确保清理残余 .tmp。
+ */
+async function writeWorkspaceFileAtomically(
+  targetFilePath: string,
+  buffer: Buffer
+): Promise<fs.Stats> {
+  const dir = path.dirname(targetFilePath);
+  const baseName = path.basename(targetFilePath);
+  const tmpFile = path.join(dir, `.tmp.${baseName}.${process.pid}.${Date.now()}.${++workspaceTmpSeq}`);
+  try {
+    await fs.promises.writeFile(tmpFile, buffer);
+    await fs.promises.rename(tmpFile, targetFilePath);
+    return await fs.promises.stat(targetFilePath);
+  } catch (err) {
+    try {
+      if (fs.existsSync(tmpFile)) await fs.promises.unlink(tmpFile);
+    } catch {
+      // ignore cleanup failure
+    }
+    throw err;
+  }
+}
+
+/**
+ * [01_dwg_render Stage1] 无覆盖原子新建文件：先写同目录 .tmp，再通过 link 原子链接至目标路径防并发覆盖与半成品暴露。
+ */
+async function createWorkspaceFileAtomicallyNoOverwrite(
+  targetFilePath: string,
+  buffer: Buffer
+): Promise<fs.Stats> {
+  const dir = path.dirname(targetFilePath);
+  const baseName = path.basename(targetFilePath);
+  const tmpFile = path.join(dir, `.tmp.${baseName}.${process.pid}.${Date.now()}.${++workspaceTmpSeq}`);
+  try {
+    await fs.promises.writeFile(tmpFile, buffer);
+    try {
+      await fs.promises.link(tmpFile, targetFilePath);
+      await fs.promises.unlink(tmpFile);
+    } catch (linkErr: any) {
+      if (linkErr?.code === 'EEXIST') {
+        throw linkErr;
+      }
+      // 部分虚拟文件系统或跨卷挂载不支持硬链接时，复检不存在后原子 rename
+      if (fs.existsSync(targetFilePath)) {
+        const existsErr = new Error('Target file already exists') as NodeJS.ErrnoException;
+        existsErr.code = 'EEXIST';
+        throw existsErr;
+      }
+      await fs.promises.rename(tmpFile, targetFilePath);
+    }
+    return await fs.promises.stat(targetFilePath);
+  } catch (err) {
+    try {
+      if (fs.existsSync(tmpFile)) await fs.promises.unlink(tmpFile);
+    } catch {
+      // ignore cleanup failure
+    }
+    throw err;
+  }
+}
+
+/**
+ * [01_dwg_render Stage1] 扫描指定工作区目录下的全部受支持文件（CAD / PDF / Word / Excel / 文本 / MD / 3D）。
+ */
+function scanWorkspaceFiles(targetDir: string, categoryFilter?: string): SampleFileItem[] {
   const resolvedDir = path.resolve(targetDir);
   if (!fs.existsSync(resolvedDir)) {
     return [];
@@ -653,8 +774,15 @@ function scanWorkspaceDwgFiles(targetDir: string): SampleFileItem[] {
   const samples: SampleFileItem[] = [];
 
   for (const fileName of fileNames) {
-    const lower = fileName.toLowerCase();
-    if (!lower.endsWith('.dwg') && !lower.endsWith('.dwg.gz') && !lower.endsWith('.cache.gz')) {
+    // 跳过原子写盘过程产生的隐藏临时文件
+    if (fileName.startsWith('.tmp.')) {
+      continue;
+    }
+    const fmt = detectFileFormat(fileName);
+    if (!fmt) {
+      continue;
+    }
+    if (categoryFilter && fmt.category !== categoryFilter) {
       continue;
     }
 
@@ -662,8 +790,9 @@ function scanWorkspaceDwgFiles(targetDir: string): SampleFileItem[] {
     try {
       const fStat = fs.statSync(fullPath);
       if (fStat.isFile()) {
+        // [11_agent_refactor Phase0] 对默认样例文件名进行 URL 编码，兼容含 #/?/空格或非 ASCII 文件名
         const fileUrl = isDefaultSamples
-          ? `/samples/${fileName}`
+          ? `/samples/${encodeURIComponent(fileName)}`
           : `/api/workspace/file?name=${encodeURIComponent(fileName)}&dir=${encodeURIComponent(
               resolvedDir
             )}`;
@@ -673,6 +802,10 @@ function scanWorkspaceDwgFiles(targetDir: string): SampleFileItem[] {
           size: fStat.size,
           sizeLabel: formatFileSizeLabel(fStat.size),
           workspaceDir: resolvedDir,
+          category: fmt.category,
+          ext: fmt.ext,
+          mtimeMs: fStat.mtimeMs,
+          editable: fmt.canEdit,
         });
       }
     } catch {
@@ -683,6 +816,9 @@ function scanWorkspaceDwgFiles(targetDir: string): SampleFileItem[] {
   samples.sort((a, b) => a.size - b.size);
   return samples;
 }
+
+// [01_dwg_render Stage1] 保留原导出/调用别名确保向后兼容
+const scanWorkspaceDwgFiles = scanWorkspaceFiles;
 
 /**
  * 解析前端传入的工作区路径参数（支持 'default' / 'public/samples' 别名）。
@@ -769,11 +905,13 @@ export async function startServer(customPort?: number): Promise<{ app: express.E
     res.setHeader(
       'Access-Control-Allow-Headers',
       'Origin, X-Requested-With, Content-Type, Accept, Authorization, Range, ' +
-      'x-minio-endpoint, x-minio-access-key, x-minio-secret-key, x-minio-bucket, x-minio-ssl, x-dwg-cache-meta'
+      'x-minio-endpoint, x-minio-access-key, x-minio-secret-key, x-minio-bucket, x-minio-ssl, x-dwg-cache-meta, x-expected-mtime-ms'
     );
+    // [11_agent_refactor Phase0] 暴露 X-Dwg-Cache-Meta 响应头供前端/跨域调试读取缓存元信息
+    // [01_dwg_render Stage1] 追加暴露 X-File-Mtime-Ms 供前端读取并发乐观锁时间戳
     res.setHeader(
       'Access-Control-Expose-Headers',
-      'Content-Length, Content-Range, Content-Disposition, ETag, x-dwg-cache-hit, x-dwg-device-profile'
+      'Content-Length, Content-Range, Content-Disposition, ETag, X-Dwg-Cache-Meta, X-File-Mtime-Ms, x-dwg-cache-hit, x-dwg-device-profile'
     );
 
     // 对所有 OPTIONS 预检请求直接响应 204 No Content，彻底杜绝预检失败
@@ -817,21 +955,18 @@ export async function startServer(customPort?: number): Promise<{ app: express.E
 
       let warning: string | undefined;
 
-      // [02_dwg_parser] 健壮性检查：若目录不存在，尝试自动创建；若无法创建或不可读，平滑 fallback 至默认可用目录
+      // [11_agent_refactor Phase0] GET 只读接口严禁自动创建目录；目录无效时仅只读回退至默认工作区并提示
       if (!fs.existsSync(targetDir) || !fs.statSync(targetDir).isDirectory()) {
-        try {
-          fs.mkdirSync(targetDir, { recursive: true });
-        } catch {
-          targetDir = SAMPLES_DIR;
-          warning = `指定的工作区目录不可访问，已自动回退至默认工作区: ${targetDir}`;
-        }
+        targetDir = SAMPLES_DIR;
+        warning = `指定的工作区目录不存在或不可访问，已自动回退至默认工作区: ${targetDir}`;
       }
 
       const isDefault = isSameDirectoryPath(targetDir, SAMPLES_DIR);
-      const samples = scanWorkspaceDwgFiles(targetDir);
+      const categoryParam = typeof req.query.category === 'string' ? req.query.category.trim() : '';
+      const samples = scanWorkspaceFiles(targetDir, categoryParam || undefined);
 
       if (samples.length === 0 && !warning) {
-        warning = '当前工作区暂无 DWG 图纸，可点击上方「打开图纸」或「切换目录」添加本地图纸';
+        warning = '当前工作区暂无受支持的文件，可点击上方「打开文件」或「切换目录」添加本地文件';
       }
 
       res.json({
@@ -924,19 +1059,23 @@ export async function startServer(customPort?: number): Promise<{ app: express.E
     }
   });
 
-  // 0.1d Stream a DWG or .gz file from a custom workspace directory
+  // 0.1d Stream a supported workspace file (with boundary check & X-File-Mtime-Ms)
   app.get('/api/workspace/file', (req, res) => {
     try {
       const rawName = String(req.query.name || '').trim();
+      if (!rawName || /[\\/]/.test(rawName)) {
+        res.status(400).json({ error: '缺少有效的文件名参数 name' });
+        return;
+      }
       const safeFileName = path.basename(rawName);
       if (!safeFileName) {
         res.status(400).json({ error: '缺少有效的文件名参数 name' });
         return;
       }
 
-      const lower = safeFileName.toLowerCase();
-      if (!lower.endsWith('.dwg') && !lower.endsWith('.dwg.gz') && !lower.endsWith('.cache.gz')) {
-        res.status(400).json({ error: '仅允许读取 .dwg 或 .dwg.cache.gz 格式文件' });
+      const fmt = detectFileFormat(safeFileName);
+      if (!fmt) {
+        res.status(400).json({ error: `暂不支持的文件格式: ${safeFileName}` });
         return;
       }
 
@@ -947,6 +1086,10 @@ export async function startServer(customPort?: number): Promise<{ app: express.E
         : userConfig.activeWorkspaceDir;
 
       const fullFilePath = path.join(targetDir, safeFileName);
+      if (!isPathWithinDirectory(fullFilePath, targetDir)) {
+        res.status(403).json({ error: '禁止越权访问工作区目录之外的文件' });
+        return;
+      }
       if (!fs.existsSync(fullFilePath) || !fs.statSync(fullFilePath).isFile()) {
         res.status(404).json({ error: `在工作区 [${targetDir}] 中未找到文件: ${safeFileName}` });
         return;
@@ -954,46 +1097,57 @@ export async function startServer(customPort?: number): Promise<{ app: express.E
 
       const stat = fs.statSync(fullFilePath);
       res.setHeader('Content-Length', String(stat.size));
-      res.setHeader(
-        'Content-Type',
-        lower.endsWith('.gz') ? 'application/gzip' : 'application/acad'
-      );
+      res.setHeader('Content-Type', fmt.mimeType);
+      res.setHeader('X-File-Mtime-Ms', String(stat.mtimeMs));
       res.setHeader(
         'Content-Disposition',
         `inline; filename*=UTF-8''${encodeURIComponent(safeFileName)}`
       );
       res.setHeader('Cache-Control', 'no-cache');
-      fs.createReadStream(fullFilePath).pipe(res);
+      // [11_agent_refactor Phase0] 捕获文件流读取异常并在客户端提前断开时销毁句柄，防止未处理 stream error 崩溃
+      const readStream = fs.createReadStream(fullFilePath);
+      readStream.on('error', (streamErr) => {
+        console.error('[DWG Workspace API] File stream error:', streamErr);
+        if (!res.headersSent) {
+          res.status(500).json({ error: '读取工作区文件流失败' });
+        } else {
+          res.destroy(streamErr);
+        }
+      });
+      res.on('close', () => {
+        if (!readStream.destroyed) readStream.destroy();
+      });
+      readStream.pipe(res);
     } catch (err: any) {
-      res.status(500).json({ error: err?.message || '读取工作区图纸文件失败' });
+      res.status(500).json({ error: err?.message || '读取工作区文件失败' });
     }
   });
 
-  // 0.1e [02_dwg_parser] 本地图纸持久化保存至工作区接口
-  /**
-   * 将本地上传的 DWG 或 .dwg.cache.gz 二进制流持久化写入当前或指定的工作区目录
-   * 严守 safeFileName 与目标工作区目录防路径穿越校验，限制 150MB 单文件上限
-   */
+  // 0.1e [02_dwg_parser -> 01_dwg_render Stage1] 本地文件持久化保存至工作区接口（支持全部受支持格式与原子新建落盘）
   app.post(
     '/api/workspace/upload',
     express.raw({ type: '*/*', limit: '150mb' }),
-    (req, res) => {
+    async (req, res) => {
       try {
         const rawName = String(req.query.name || '').trim();
-        const safeFileName = path.basename(rawName);
-        if (!safeFileName) {
+        if (!rawName || /[\\/]/.test(rawName)) {
           res.status(400).json({ error: '缺少有效的文件名参数 name' });
           return;
         }
+        const safeFileName = path.basename(rawName);
+        if (!safeFileName || safeFileName.startsWith('.tmp.')) {
+          res.status(400).json({ error: '文件名不合法' });
+          return;
+        }
 
-        const lower = safeFileName.toLowerCase();
-        if (!lower.endsWith('.dwg') && !lower.endsWith('.dwg.gz') && !lower.endsWith('.cache.gz')) {
-          res.status(400).json({ error: '仅允许上传 .dwg 或 .dwg.cache.gz 格式文件' });
+        const fmt = detectFileFormat(safeFileName);
+        if (!fmt) {
+          res.status(400).json({ error: `暂不支持保存该格式文件: ${safeFileName}` });
           return;
         }
 
         const buffer = req.body;
-        if (!Buffer.isBuffer(buffer) || buffer.length === 0) {
+        if (!Buffer.isBuffer(buffer) || (buffer.length === 0 && fmt.category !== 'text' && fmt.category !== 'markdown')) {
           res.status(400).json({ error: '上传文件内容为空' });
           return;
         }
@@ -1004,8 +1158,8 @@ export async function startServer(customPort?: number): Promise<{ app: express.E
           ? resolveRequestedWorkspaceDir(rawDir, userConfig.activeWorkspaceDir)
           : userConfig.activeWorkspaceDir;
 
-        if (path.resolve(targetDir) !== path.resolve(userConfig.activeWorkspaceDir)) {
-          res.status(409).json({error: '工作区已切换，请刷新后重试'});
+        if (!isSameDirectoryPath(targetDir, userConfig.activeWorkspaceDir)) {
+          res.status(409).json({ error: '工作区已切换，请刷新后重试' });
           return;
         }
         // 确保工作区目标目录存在
@@ -1017,12 +1171,17 @@ export async function startServer(customPort?: number): Promise<{ app: express.E
         }
 
         const targetFilePath = path.join(targetDir, safeFileName);
-        // 执行原子写入落盘
+        if (!isPathWithinDirectory(targetFilePath, targetDir)) {
+          res.status(403).json({ error: '禁止越权写入工作区目录之外' });
+          return;
+        }
+        // [01_dwg_render Stage1] 改用同目录临时文件原子新建，避免并发半成品写入风险
+        let stat: fs.Stats;
         try {
-          fs.writeFileSync(targetFilePath, buffer, { flag: 'wx' });
+          stat = await createWorkspaceFileAtomicallyNoOverwrite(targetFilePath, buffer);
         } catch (error) {
           if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
-          res.status(409).json({error: '工作区已有同名图纸，请重命名后再保存'});
+          res.status(409).json({ error: '工作区已有同名文件，请重命名后再保存' });
           return;
         }
 
@@ -1031,6 +1190,9 @@ export async function startServer(customPort?: number): Promise<{ app: express.E
           fileName: safeFileName,
           workspaceDir: targetDir,
           bytes: buffer.length,
+          mtimeMs: stat.mtimeMs,
+          category: fmt.category,
+          ext: fmt.ext,
         });
       } catch (err: any) {
         res.status(500).json({ error: err?.message || '保存文件至工作区失败' });
@@ -1038,12 +1200,137 @@ export async function startServer(customPort?: number): Promise<{ app: express.E
     }
   );
 
-  // 0.2 MinIO S3 Status & Bucket DWG File Listing API (AWS Signature V4)
+  // 0.1f [01_dwg_render Stage1] 工作区文件安全原子覆盖保存 / 另存为接口 (含 expectedMtimeMs 乐观锁与 .tmp 清理)
+  app.put(
+    '/api/workspace/file',
+    express.raw({ type: '*/*', limit: '150mb' }),
+    async (req, res) => {
+      try {
+        const rawName = String(req.query.name || '').trim();
+        if (!rawName || /[\\/]/.test(rawName)) {
+          res.status(400).json({ error: '缺少有效的文件名参数 name' });
+          return;
+        }
+        const safeFileName = path.basename(rawName);
+        if (!safeFileName || safeFileName.startsWith('.tmp.')) {
+          res.status(400).json({ error: '文件名不合法' });
+          return;
+        }
+
+        const mode = String(req.query.mode || 'overwrite').trim() === 'saveAs' ? 'saveAs' : 'overwrite';
+        const fmt = detectFileFormat(safeFileName);
+        if (!fmt) {
+          res.status(400).json({ error: `暂不支持保存该格式文件: ${safeFileName}` });
+          return;
+        }
+        if (mode === 'overwrite' && !fmt.canOverwriteSave) {
+          res.status(400).json({ error: `${fmt.label} 不支持直接覆盖原文件，请使用另存为` });
+          return;
+        }
+
+        const buffer = Buffer.isBuffer(req.body) ? req.body : Buffer.alloc(0);
+        if (buffer.length === 0 && fmt.category !== 'text' && fmt.category !== 'markdown') {
+          res.status(400).json({ error: '保存内容为空' });
+          return;
+        }
+
+        const userConfig = readUserLightweightConfig();
+        const rawDir = typeof req.query.dir === 'string' ? req.query.dir.trim() : '';
+        const targetDir = rawDir
+          ? resolveRequestedWorkspaceDir(rawDir, userConfig.activeWorkspaceDir)
+          : userConfig.activeWorkspaceDir;
+
+        if (!isSameDirectoryPath(targetDir, userConfig.activeWorkspaceDir)) {
+          res.status(409).json({ error: '工作区已切换，请刷新后重试' });
+          return;
+        }
+        if (!fs.existsSync(targetDir) || !fs.statSync(targetDir).isDirectory()) {
+          res.status(404).json({ error: `工作区目录不存在: ${targetDir}` });
+          return;
+        }
+
+        const targetFilePath = path.join(targetDir, safeFileName);
+        if (!isPathWithinDirectory(targetFilePath, targetDir)) {
+          res.status(403).json({ error: '禁止越权写入工作区目录之外' });
+          return;
+        }
+
+        if (mode === 'saveAs') {
+          let stat: fs.Stats;
+          try {
+            stat = await createWorkspaceFileAtomicallyNoOverwrite(targetFilePath, buffer);
+          } catch (error) {
+            if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
+            res.status(409).json({ error: `目标文件已存在: ${safeFileName}`, conflict: true });
+            return;
+          }
+          res.json({
+            success: true,
+            mode: 'saveAs',
+            fileName: safeFileName,
+            workspaceDir: targetDir,
+            bytes: buffer.length,
+            mtimeMs: stat.mtimeMs,
+            category: fmt.category,
+            ext: fmt.ext,
+          });
+          return;
+        }
+
+        // overwrite 模式：校验可选 expectedMtimeMs 乐观锁
+        const rawExpectedMtime = String(
+          req.query.expectedMtimeMs ?? req.headers['x-expected-mtime-ms'] ?? ''
+        ).trim();
+        if (rawExpectedMtime) {
+          const expectedMtimeMs = Number(rawExpectedMtime);
+          if (!Number.isFinite(expectedMtimeMs)) {
+            res.status(400).json({ error: '无效的 expectedMtimeMs 参数' });
+            return;
+          }
+          if (!fs.existsSync(targetFilePath) || !fs.statSync(targetFilePath).isFile()) {
+            res.status(409).json({
+              error: '原文件已被外部删除或移动，无法直接覆盖',
+              conflict: true,
+              currentMtimeMs: null,
+            });
+            return;
+          }
+          const currentStat = fs.statSync(targetFilePath);
+          if (Math.abs(currentStat.mtimeMs - expectedMtimeMs) > 1) {
+            res.status(409).json({
+              error: '文件已被其他程序修改，请确认是否另存为新副本',
+              conflict: true,
+              currentMtimeMs: currentStat.mtimeMs,
+            });
+            return;
+          }
+        }
+
+        const writtenStat = await writeWorkspaceFileAtomically(targetFilePath, buffer);
+        res.json({
+          success: true,
+          mode: 'overwrite',
+          fileName: safeFileName,
+          workspaceDir: targetDir,
+          bytes: buffer.length,
+          mtimeMs: writtenStat.mtimeMs,
+          category: fmt.category,
+          ext: fmt.ext,
+        });
+      } catch (err: any) {
+        res.status(500).json({ error: err?.message || '保存工作区文件失败' });
+      }
+    }
+  );
+
+  // 0.2 MinIO S3 Status & Bucket Multi-Format File Listing API (AWS Signature V4, Read-Only)
   app.get('/api/minio/status', (req, res) => {
     const startTime = Date.now();
     try {
       const config = resolveMinioConfigFromRequest(req);
-      let rawPrefix = typeof req.query.prefix === 'string' ? req.query.prefix.trim() : 'dwg/';
+      // [01_dwg_render Stage1] 支持空前缀默认浏览全部受支持对象，同时兼容传入 dwg/ 等前缀
+      let rawPrefix = typeof req.query.prefix === 'string' ? req.query.prefix.trim() : '';
+      const categoryFilter = typeof req.query.category === 'string' ? req.query.category.trim() : '';
       const targetBucket = config.bucket;
 
       if (!hasMinioConnection(config, targetBucket)) {
@@ -1099,7 +1386,10 @@ export async function startServer(customPort?: number): Promise<{ app: express.E
               return;
             }
 
-            const files = parseS3ListXml(xmlBody, targetBucket);
+            const allFiles = parseS3ListXml(xmlBody, targetBucket);
+            const files = categoryFilter
+              ? allFiles.filter((f) => f.category === categoryFilter)
+              : allFiles;
             res.json({
               connected: true,
               latencyMs,
@@ -1210,8 +1500,9 @@ export async function startServer(customPort?: number): Promise<{ app: express.E
           if (s3Res.headers['etag']) {
             res.setHeader('ETag', s3Res.headers['etag']);
           }
-          const fileName = objectKey.split('/').pop() || 'drawing.dwg';
-          res.setHeader('Content-Type', 'application/acad');
+          const fileName = objectKey.split('/').pop() || 'file';
+          // [01_dwg_render Stage1] 按实际文件后缀返回准确 MIME（严格保持只读）
+          res.setHeader('Content-Type', getMimeType(fileName));
           res.setHeader(
             'Content-Disposition',
             `inline; filename*=UTF-8''${encodeURIComponent(fileName)}`
@@ -1251,31 +1542,41 @@ export async function startServer(customPort?: number): Promise<{ app: express.E
   });
 
   // 1. List all shared Gzip cache entries stored on the local server disk
-  app.get('/api/dwg-cache', (_req, res) => {
-    const index = readServerCacheIndex();
-    const validEntries: ServerGzipCacheMeta[] = [];
-    let dirty = false;
+  app.get('/api/dwg-cache', async (_req, res) => {
+    try {
+      const index = readServerCacheIndex();
+      const validEntries: ServerGzipCacheMeta[] = [];
+      const staleFingerprints: string[] = [];
 
-    for (const [fp, meta] of Object.entries(index)) {
-      const filePath = getGzFilePath(fp);
-      if (fs.existsSync(filePath)) {
-        validEntries.push(meta);
-      } else {
-        delete index[fp];
-        dirty = true;
+      for (const [fp, meta] of Object.entries(index)) {
+        const filePath = getGzFilePath(fp);
+        if (fs.existsSync(filePath)) {
+          validEntries.push(meta);
+        } else {
+          staleFingerprints.push(fp);
+        }
       }
-    }
 
-    if (dirty) {
-      writeServerCacheIndex(index);
-    }
+      if (staleFingerprints.length > 0) {
+        // [11_agent_refactor Phase0] 清理失效索引统一经串行写队列执行，并在锁内复检文件存在性
+        await enqueueServerCacheIndexUpdate((latestIndex) => {
+          for (const fp of staleFingerprints) {
+            if (!fs.existsSync(getGzFilePath(fp))) {
+              delete latestIndex[fp];
+            }
+          }
+        });
+      }
 
-    validEntries.sort((a, b) => b.updatedAt - a.updatedAt);
-    res.json({
-      shared: true,
-      cacheDir: '.cache/dwg-gzip',
-      entries: validEntries,
-    });
+      validEntries.sort((a, b) => b.updatedAt - a.updatedAt);
+      res.json({
+        shared: true,
+        cacheDir: '.cache/dwg-gzip',
+        entries: validEntries,
+      });
+    } catch (err: any) {
+      res.status(500).json({ error: err?.message || 'Failed to read server cache list' });
+    }
   });
 
   // 2. Download a specific .dwg.cache.gz binary stream by fingerprint (shared across all LAN devices)
@@ -1291,17 +1592,37 @@ export async function startServer(customPort?: number): Promise<{ app: express.E
     }
 
     if (meta) {
-      meta.updatedAt = Date.now();
-      index[fp] = meta;
-      writeServerCacheIndex(index);
-      res.setHeader('X-Dwg-Cache-Meta', encodeURIComponent(JSON.stringify(meta)));
+      const nextUpdatedAt = Date.now();
+      const responseMeta: ServerGzipCacheMeta = { ...meta, updatedAt: nextUpdatedAt };
+      res.setHeader('X-Dwg-Cache-Meta', encodeURIComponent(JSON.stringify(responseMeta)));
+      // [11_agent_refactor Phase0] 响应头先行构造并异步串行刷新 updatedAt，不阻塞流下载且不与 POST 冲突
+      void enqueueServerCacheIndexUpdate((latestIndex) => {
+        if (latestIndex[fp]) {
+          latestIndex[fp].updatedAt = nextUpdatedAt;
+        }
+      }).catch(() => {
+        // Warning already logged in enqueueServerCacheOp; keep download stream resilient
+      });
     }
 
     const stat = fs.statSync(filePath);
     res.setHeader('Content-Type', 'application/gzip');
     res.setHeader('Content-Length', String(stat.size));
     res.setHeader('Cache-Control', 'no-cache');
-    fs.createReadStream(filePath).pipe(res);
+    // [11_agent_refactor Phase0] 捕获缓存文件流异常并清理提前断开的连接句柄
+    const cacheStream = fs.createReadStream(filePath);
+    cacheStream.on('error', (streamErr) => {
+      console.error('[ServerGzipCache] Cache stream error:', streamErr);
+      if (!res.headersSent) {
+        res.status(500).json({ error: '读取共享缓存流失败' });
+      } else {
+        res.destroy(streamErr);
+      }
+    });
+    res.on('close', () => {
+      if (!cacheStream.destroyed) cacheStream.destroy();
+    });
+    cacheStream.pipe(res);
   });
 
   // 3. Upload / persist a .dwg.cache.gz binary to the server disk so all devices can share it
@@ -1311,7 +1632,7 @@ export async function startServer(customPort?: number): Promise<{ app: express.E
       type: ['application/gzip', 'application/octet-stream', '*/*'],
       limit: '150mb',
     }),
-    (req, res) => {
+    async (req, res) => {
       try {
         const fp = sanitizeFingerprint(req.params.fingerprint);
         const body = req.body as Buffer;
@@ -1322,7 +1643,19 @@ export async function startServer(customPort?: number): Promise<{ app: express.E
 
         ensureCacheDir();
         const filePath = getGzFilePath(fp);
-        fs.writeFileSync(filePath, body);
+        const gzTmpFile = `${filePath}.tmp.${process.pid}.${Date.now()}.${++cacheTmpSeq}`;
+        // [11_agent_refactor Phase0] 改用临时文件异步写盘并原子替换，避免大缓存阻塞事件循环或暴露半成品
+        try {
+          await fs.promises.writeFile(gzTmpFile, body);
+          await fs.promises.rename(gzTmpFile, filePath);
+        } catch (writeErr) {
+          try {
+            if (fs.existsSync(gzTmpFile)) await fs.promises.unlink(gzTmpFile);
+          } catch {
+            // ignore
+          }
+          throw writeErr;
+        }
 
         const now = Date.now();
         let clientMeta: Partial<ServerGzipCacheMeta> = {};
@@ -1350,27 +1683,27 @@ export async function startServer(customPort?: number): Promise<{ app: express.E
           updatedAt: now,
         };
 
-        const index = readServerCacheIndex();
-        index[fp] = meta;
+        await enqueueServerCacheIndexUpdate((index) => {
+          index[fp] = meta;
 
-        // Enforce LRU limit on server disk
-        const allItems = Object.values(index).sort((a, b) => b.updatedAt - a.updatedAt);
-        if (allItems.length > MAX_SERVER_CACHE_ENTRIES) {
-          const toRemove = allItems.slice(MAX_SERVER_CACHE_ENTRIES);
-          for (const oldItem of toRemove) {
-            delete index[oldItem.fingerprint];
-            const oldPath = getGzFilePath(oldItem.fingerprint);
-            if (fs.existsSync(oldPath)) {
-              try {
-                fs.unlinkSync(oldPath);
-              } catch {
-                // ignore
+          // Enforce LRU limit on server disk
+          const allItems = Object.values(index).sort((a, b) => b.updatedAt - a.updatedAt);
+          if (allItems.length > MAX_SERVER_CACHE_ENTRIES) {
+            const toRemove = allItems.slice(MAX_SERVER_CACHE_ENTRIES);
+            for (const oldItem of toRemove) {
+              delete index[oldItem.fingerprint];
+              const oldPath = getGzFilePath(oldItem.fingerprint);
+              if (fs.existsSync(oldPath)) {
+                try {
+                  fs.unlinkSync(oldPath);
+                } catch {
+                  // ignore
+                }
               }
             }
           }
-        }
+        });
 
-        writeServerCacheIndex(index);
         res.json({ ok: true, meta });
       } catch (err: any) {
         res.status(500).json({ error: err?.message || 'Failed to write server cache' });
@@ -1379,41 +1712,48 @@ export async function startServer(customPort?: number): Promise<{ app: express.E
   );
 
   // 4. Delete a single shared Gzip cache entry
-  app.delete('/api/dwg-cache/:fingerprint', (req, res) => {
-    const fp = sanitizeFingerprint(req.params.fingerprint);
-    const index = readServerCacheIndex();
-    delete index[fp];
-    writeServerCacheIndex(index);
-
-    const filePath = getGzFilePath(fp);
-    if (fs.existsSync(filePath)) {
-      try {
-        fs.unlinkSync(filePath);
-      } catch {
-        // ignore
-      }
-    }
-    res.json({ ok: true });
-  });
-
-  // 5. Clear all shared Gzip cache entries on server disk
-  app.delete('/api/dwg-cache', (_req, res) => {
-    ensureCacheDir();
+  app.delete('/api/dwg-cache/:fingerprint', async (req, res) => {
     try {
-      const files = fs.readdirSync(CACHE_DIR);
-      for (const f of files) {
-        if (f.endsWith('.gz') || f === 'index.json') {
+      const fp = sanitizeFingerprint(req.params.fingerprint);
+      // [11_agent_refactor Phase0] 单条删除经串行队列同步清理 index.json 与对应 .gz 文件
+      await enqueueServerCacheIndexUpdate((index) => {
+        delete index[fp];
+        const filePath = getGzFilePath(fp);
+        if (fs.existsSync(filePath)) {
           try {
-            fs.unlinkSync(path.join(CACHE_DIR, f));
+            fs.unlinkSync(filePath);
           } catch {
             // ignore
           }
         }
-      }
-    } catch {
-      // ignore
+      });
+      res.json({ ok: true });
+    } catch (err: any) {
+      res.status(500).json({ error: err?.message || 'Failed to delete server cache entry' });
     }
-    res.json({ ok: true });
+  });
+
+  // 5. Clear all shared Gzip cache entries on server disk
+  app.delete('/api/dwg-cache', async (_req, res) => {
+    try {
+      // [11_agent_refactor Phase0] 全量清空复用同一串行队列，避免与并发 POST/GET 索引更新竞争
+      await enqueueServerCacheOp(async () => {
+        ensureCacheDir();
+        const files = await fs.promises.readdir(CACHE_DIR);
+        for (const f of files) {
+          if (f.endsWith('.gz') || f === 'index.json') {
+            try {
+              await fs.promises.unlink(path.join(CACHE_DIR, f));
+            } catch {
+              // ignore
+            }
+          }
+        }
+      });
+      res.json({ ok: true });
+    } catch (err: any) {
+      res.status(500).json({ error: err?.message || 'Failed to clear server cache' });
+    }
   });
 
   // 6. 多级子路径静态资源智能重定向/映射中间件（防深层图纸路由 SPA 白屏）
@@ -1490,14 +1830,42 @@ export async function startServer(customPort?: number): Promise<{ app: express.E
       }
 
       if (staticSubPath) {
-        const targetInDist = path.join(distPath, staticSubPath);
-        if (fs.existsSync(targetInDist) && fs.statSync(targetInDist).isFile()) {
-          res.sendFile(targetInDist);
+        // [11_agent_refactor Phase0] 静态资源根目录边界校验：解码后验证路径必须落于 dist/public 根目录内，防止目录穿越
+        const trySendWithinRoot = (rootDir: string, relSubPath: string): 'sent' | 'missing' | 'traversal' => {
+          let decoded = relSubPath;
+          try {
+            decoded = decodeURIComponent(relSubPath);
+          } catch {
+            return 'traversal';
+          }
+          const resolvedRoot = path.resolve(rootDir);
+          const resolvedTarget = path.resolve(resolvedRoot, decoded);
+          const rootWithSep = resolvedRoot.endsWith(path.sep) ? resolvedRoot : `${resolvedRoot}${path.sep}`;
+          const inRoot =
+            process.platform === 'win32'
+              ? resolvedTarget.toLowerCase().startsWith(rootWithSep.toLowerCase())
+              : resolvedTarget.startsWith(rootWithSep);
+          if (!inRoot) {
+            return 'traversal';
+          }
+          if (fs.existsSync(resolvedTarget) && fs.statSync(resolvedTarget).isFile()) {
+            res.sendFile(resolvedTarget);
+            return 'sent';
+          }
+          return 'missing';
+        };
+
+        const distResult = trySendWithinRoot(distPath, staticSubPath);
+        if (distResult === 'sent') return;
+        if (distResult === 'traversal') {
+          res.status(403).type('text/plain').send('Forbidden');
           return;
         }
-        const targetInPublic = path.join(publicPath, staticSubPath);
-        if (fs.existsSync(targetInPublic) && fs.statSync(targetInPublic).isFile()) {
-          res.sendFile(targetInPublic);
+
+        const publicResult = trySendWithinRoot(publicPath, staticSubPath);
+        if (publicResult === 'sent') return;
+        if (publicResult === 'traversal') {
+          res.status(403).type('text/plain').send('Forbidden');
           return;
         }
 

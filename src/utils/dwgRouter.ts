@@ -11,9 +11,9 @@
 export type DwgRouteMode = 'home' | 'builtin' | 'minio' | 'local';
 
 export interface DwgRouteState {
-  /** 当前路由模式：home 为首页工作台，builtin/minio/local 为三类图纸源 */
+  /** 当前路由模式：home 为首页工作台，builtin/minio/local 为三类文件源 */
   mode: DwgRouteMode;
-  /** 图纸文件名或对象存储路径（如 `canteen.dwg` 或 `drawings/dwg/sample.dwg`） */
+  /** 文件名或对象存储路径（如 `canteen.dwg`、`report.pdf` 或 `drawings/dwg/sample.dwg`） */
   filePath?: string;
   /** 方式 1 自定义工作区目录路径（当非默认 public/samples 时通过 ?dir= 携带） */
   workspaceDir?: string;
@@ -21,6 +21,10 @@ export interface DwgRouteState {
   fingerprint?: string;
   /** 方式 2 自定义 MinIO 服务地址（通过 ?endpoint= 携带） */
   minioEndpoint?: string;
+  /** [01_dwg_render Stage1] 可选工作台分屏槽位参数 (?pane=...) */
+  pane?: string;
+  /** [01_dwg_render Stage1] 可选独立桌面窗口标识 (?window=...) */
+  windowId?: string;
 }
 
 /**
@@ -128,6 +132,14 @@ export function parseDwgRouteFromLocation(
     effectiveSearch.startsWith('?') ? effectiveSearch.slice(1) : effectiveSearch
   );
 
+  const paneParam = params.get('pane')?.trim() || undefined;
+  const windowParam = params.get('window')?.trim() || undefined;
+  const attachWorkbenchMeta = (state: DwgRouteState): DwgRouteState => {
+    if (paneParam) state.pane = paneParam;
+    if (windowParam) state.windowId = windowParam;
+    return state;
+  };
+
   // 规范化路径片段
   const segments = effectivePath
     .split('/')
@@ -139,11 +151,11 @@ export function parseDwgRouteFromLocation(
     const rawFileName = segments.slice(1).map(safeDecodeURIComponent).join('/');
     const dirParam = params.get('dir')?.trim() || undefined;
     if (rawFileName) {
-      return {
+      return attachWorkbenchMeta({
         mode: 'builtin',
         filePath: rawFileName,
         workspaceDir: dirParam && !isDefaultSamplesWorkspaceDir(dirParam) ? dirParam : undefined,
-      };
+      });
     }
     return { mode: 'home' };
   }
@@ -156,11 +168,11 @@ export function parseDwgRouteFromLocation(
     const endpointParam =
       params.get('endpoint')?.trim() || params.get('minioEndpoint')?.trim() || undefined;
     if (normalizedPath) {
-      return {
+      return attachWorkbenchMeta({
         mode: 'minio',
         filePath: normalizedPath,
         minioEndpoint: endpointParam,
-      };
+      });
     }
     return { mode: 'home' };
   }
@@ -170,11 +182,11 @@ export function parseDwgRouteFromLocation(
     const fileName = segments.slice(1).map(safeDecodeURIComponent).join('/');
     const fp = params.get('fp')?.trim() || undefined;
     if (fileName) {
-      return {
+      return attachWorkbenchMeta({
         mode: 'local',
         filePath: fileName,
         fingerprint: fp,
-      };
+      });
     }
     return { mode: 'home' };
   }
@@ -239,6 +251,16 @@ export function buildDwgRouteUrl(state: DwgRouteState): string {
     return '/';
   }
 
+  const appendParams = (base: string, entries: Array<[string, string | undefined]>): string => {
+    const search = new URLSearchParams();
+    for (const [k, v] of entries) {
+      const trimmed = v?.trim();
+      if (trimmed) search.set(k, trimmed);
+    }
+    const qs = search.toString();
+    return qs ? `${base}?${qs}` : base;
+  };
+
   if (state.mode === 'builtin') {
     const cleanName = (state.filePath || '')
       .trim()
@@ -246,10 +268,15 @@ export function buildDwgRouteUrl(state: DwgRouteState): string {
       .replace(/^.*[\\/]/, '');
     if (!cleanName) return '/';
     const base = `/builtin/${encodeURIComponent(cleanName)}`;
-    if (state.workspaceDir && !isDefaultSamplesWorkspaceDir(state.workspaceDir)) {
-      return `${base}?dir=${encodeURIComponent(state.workspaceDir.trim())}`;
-    }
-    return base;
+    const dirValue =
+      state.workspaceDir && !isDefaultSamplesWorkspaceDir(state.workspaceDir)
+        ? state.workspaceDir.trim()
+        : undefined;
+    return appendParams(base, [
+      ['dir', dirValue],
+      ['pane', state.pane],
+      ['window', state.windowId],
+    ]);
   }
 
   if (state.mode === 'minio') {
@@ -261,21 +288,22 @@ export function buildDwgRouteUrl(state: DwgRouteState): string {
       .map((seg) => encodeURIComponent(seg))
       .join('/');
     const base = `/minio/${encodedSegments}`;
-    const ep = state.minioEndpoint?.trim();
-    if (ep) {
-      return `${base}?endpoint=${encodeURIComponent(ep)}`;
-    }
-    return base;
+    return appendParams(base, [
+      ['endpoint', state.minioEndpoint],
+      ['pane', state.pane],
+      ['window', state.windowId],
+    ]);
   }
 
   if (state.mode === 'local') {
     const cleanName = (state.filePath || '').trim().replace(/^.*[\\/]/, '');
     if (!cleanName) return '/';
     const base = `/local/${encodeURIComponent(cleanName)}`;
-    if (state.fingerprint?.trim()) {
-      return `${base}?fp=${encodeURIComponent(state.fingerprint.trim())}`;
-    }
-    return base;
+    return appendParams(base, [
+      ['fp', state.fingerprint],
+      ['pane', state.pane],
+      ['window', state.windowId],
+    ]);
   }
 
   return '/';
@@ -291,7 +319,9 @@ export function buildBuiltinFetchUrl(fileName: string, workspaceDir?: string): s
     .replace(/^.*[\\/]/, '');
   if (!cleanName) return '';
   if (!workspaceDir || isDefaultSamplesWorkspaceDir(workspaceDir)) {
-    return `/samples/${cleanName}`;
+    // [11_agent_refactor Phase0] 转义 % / # / ? / 空白等会截断路径的字符，同时保留现行中文路由单元测试断言兼容
+    const safeSegment = cleanName.replace(/[%#?\s]/g, (ch) => encodeURIComponent(ch));
+    return `/samples/${safeSegment}`;
   }
   return `/api/workspace/file?name=${encodeURIComponent(cleanName)}&dir=${encodeURIComponent(
     workspaceDir.trim()

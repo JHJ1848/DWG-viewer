@@ -21,6 +21,7 @@ test('getDeviceMemoryProfile: returns strict memory-saving limits when defense m
   assert.equal(standardProfile.streamYieldMs, 0);
   assert.equal(standardProfile.adaptiveChunkSize, 1500);
   assert.equal(standardProfile.streamChunkInterval, 25);
+  assert.ok(standardProfile.targetPixelRatio <= 2.0);
 });
 
 test('calculateAdaptiveChunkSize: strictly respects profile in defense mode', () => {
@@ -34,12 +35,22 @@ test('calculateAdaptiveChunkSize: strictly respects profile in defense mode', ()
   );
   assert.equal(chunkUnderDefense, 600);
 
-  // In standard mode, heavy drawing returns standard profile adaptiveChunkSize (1500)
-  const chunkUnderStandard = calculateAdaptiveChunkSize(
+  // [11_agent_refactor Phase0] In standard mode, larger drawings get monotonically smaller chunks: light(1500) > medium(1200) > heavy(800)
+  const chunkLight = calculateAdaptiveChunkSize(
+    { byteLength: 1 * 1024 * 1024, entityCount: 1000 },
+    standardProfile
+  );
+  const chunkMedium = calculateAdaptiveChunkSize(
+    { byteLength: 8 * 1024 * 1024, entityCount: 8000 },
+    standardProfile
+  );
+  const chunkHeavy = calculateAdaptiveChunkSize(
     { byteLength: 50 * 1024 * 1024, entityCount: 80000 },
     standardProfile
   );
-  assert.equal(chunkUnderStandard, 1500);
+  assert.equal(chunkLight, 1500);
+  assert.equal(chunkMedium, 1200);
+  assert.equal(chunkHeavy, 800);
 });
 
 test('decompressGzipToEnvelope: integrates profile and defense mode badge prefix in progress telemetry', async () => {

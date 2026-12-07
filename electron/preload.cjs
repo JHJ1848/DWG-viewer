@@ -5,7 +5,7 @@
  * 2. 注入应用服务端口获取能力 (getServerUrl) 与命令行图纸关联监听 (onOpenDwgFile)；
  * 3. 增强类型与调用容错，保障文件选择与工作区切换原生能力稳定。
  */
-const { contextBridge, ipcRenderer } = require('electron');
+const { contextBridge, ipcRenderer, webUtils } = require('electron');
 
 let cachedServerUrl = 'http://127.0.0.1:3000';
 ipcRenderer.invoke('app:getServerUrl').then((url) => {
@@ -24,7 +24,7 @@ contextBridge.exposeInMainWorld('electronAPI', {
   isElectron: true,
   platform: process.platform,
   /**
-   * 调用原生文件对话框选择并读取本地 .dwg / .dwg.cache.gz 文件
+   * 调用原生文件对话框选择并读取本地 .dwg / .dwg.cache.gz 文件 (向后兼容)
    */
   openDwgFileDialog: async () => {
     try {
@@ -32,6 +32,49 @@ contextBridge.exposeInMainWorld('electronAPI', {
     } catch (err) {
       console.error('[Preload] openDwgFileDialog error:', err);
       return null;
+    }
+  },
+  /**
+   * [01_dwg_render Stage1] 调用原生多格式文件对话框（支持多选）
+   */
+  openFilesDialog: async (options) => {
+    try {
+      return await ipcRenderer.invoke('dialog:openFile', options);
+    } catch (err) {
+      console.error('[Preload] openFilesDialog error:', err);
+      return null;
+    }
+  },
+  /**
+   * [01_dwg_render Stage1] 通过 Electron webUtils 解析拖放 File 对象的真实磁盘路径
+   */
+  getPathForFile: (file) => {
+    try {
+      if (!file || typeof webUtils?.getPathForFile !== 'function') return null;
+      const p = webUtils.getPathForFile(file);
+      return p || null;
+    } catch {
+      return null;
+    }
+  },
+  /**
+   * [01_dwg_render Stage1] 原路径安全原子覆盖保存本地文件（支持 expectedMtimeMs 乐观锁）
+   */
+  saveFileDirect: async (payload) => {
+    try {
+      return await ipcRenderer.invoke('file:saveDirect', payload);
+    } catch (err) {
+      return { ok: false, error: err?.message || 'saveFileDirect IPC failed' };
+    }
+  },
+  /**
+   * [01_dwg_render Stage1] 唤起原生「另存为」对话框并原子落盘
+   */
+  saveFileAsDialog: async (payload) => {
+    try {
+      return await ipcRenderer.invoke('file:saveAsDialog', payload);
+    } catch (err) {
+      return { ok: false, error: err?.message || 'saveFileAsDialog IPC failed' };
     }
   },
   /**
@@ -58,11 +101,25 @@ contextBridge.exposeInMainWorld('electronAPI', {
     }
   },
   /**
-   * 监听来自主进程的命令行/双击打开图纸通知
+   * 监听来自主进程的命令行/双击打开图纸通知，并返回取消订阅函数（对齐 onLanguage 模式）
    */
   onOpenDwgFile: (callback) => {
-    if (typeof callback === 'function') {
-      ipcRenderer.on('app:openDwgFile', (_event, data) => callback(data));
+    if (typeof callback !== 'function') {
+      return () => {};
     }
+    const handler = (_event, data) => callback(data);
+    ipcRenderer.on('app:openDwgFile', handler);
+    return () => ipcRenderer.removeListener('app:openDwgFile', handler);
+  },
+  /**
+   * [01_dwg_render Stage1] 监听多格式命令行/文件关联打开通知，并返回取消订阅函数
+   */
+  onOpenFile: (callback) => {
+    if (typeof callback !== 'function') {
+      return () => {};
+    }
+    const handler = (_event, data) => callback(data);
+    ipcRenderer.on('app:openFile', handler);
+    return () => ipcRenderer.removeListener('app:openFile', handler);
   },
 });

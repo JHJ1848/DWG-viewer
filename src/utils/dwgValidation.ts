@@ -1,12 +1,28 @@
+import {
+  detectFileFormat,
+  type FileCategory,
+  isSupportedFileName,
+  sniffFormatFromMagicBytes,
+} from '../shared/fileFormats.ts';
+
 export interface DwgValidationResult {
   valid: boolean;
   reason?: string;
+  category?: FileCategory;
+  ext?: string;
 }
 
 export interface DwgHeaderInfo {
   isDwg: boolean;
   versionCode: string;
   versionLabel: string;
+}
+
+export interface FileMagicInspectionResult {
+  category: FileCategory | null;
+  ext: string | null;
+  label: string;
+  matchesDeclaredType: boolean;
 }
 
 const DWG_VERSION_MAP: Record<string, string> = {
@@ -65,6 +81,29 @@ export function validateDwgOrCacheFileName(fileName: string): DwgValidationResul
 }
 
 /**
+ * [01_dwg_render Stage1] 校验文件名是否属于工作台支持的全格式白名单（CAD / PDF / Word / Excel / 文本 / MD / 3D）。
+ */
+export function validateSupportedFileName(fileName: string): DwgValidationResult {
+  const trimmed = (fileName || '').trim();
+  if (!trimmed) {
+    return { valid: false, reason: '文件名不能为空' };
+  }
+  const fmt = detectFileFormat(trimmed);
+  if (!fmt) {
+    const ext = trimmed.includes('.') ? `.${trimmed.split('.').pop()}` : '未知格式';
+    return {
+      valid: false,
+      reason: `格式不受支持 (${ext})：当前支持 CAD、PDF、Word、Excel、TXT/Markdown 与常见 3D 模型`,
+    };
+  }
+  return {
+    valid: true,
+    category: fmt.category,
+    ext: fmt.ext,
+  };
+}
+
+/**
  * Reads the first 6 bytes of a DWG binary buffer to identify its AutoCAD version signature.
  */
 export function inspectDwgHeader(buffer: ArrayBuffer | Uint8Array): DwgHeaderInfo {
@@ -98,6 +137,54 @@ export function inspectDwgHeader(buffer: ArrayBuffer | Uint8Array): DwgHeaderInf
 }
 
 /**
+ * [01_dwg_render Stage1] 检查任意受支持文件二进制魔数（PDF / ZIP(DOCX,XLSX) / GLB / FBX / DWG / GZIP / 文本）。
+ */
+export function inspectFileMagicHeader(
+  fileName: string,
+  buffer: ArrayBuffer | Uint8Array
+): FileMagicInspectionResult {
+  const bytes = buffer instanceof Uint8Array ? buffer : new Uint8Array(buffer);
+  const declared = detectFileFormat(fileName);
+  const sniffed = sniffFormatFromMagicBytes(bytes);
+
+  if (sniffed) {
+    return {
+      category: sniffed.category,
+      ext: sniffed.ext,
+      label: sniffed.label,
+      matchesDeclaredType: declared ? declared.category === sniffed.category : true,
+    };
+  }
+
+  // PK\x03\x04 ZIP 容器：对应 OOXML (.docx / .xlsx)
+  if (bytes.byteLength >= 4 && bytes[0] === 0x50 && bytes[1] === 0x4b && bytes[2] === 0x03 && bytes[3] === 0x04) {
+    const isOfficeZip = declared?.category === 'word' || declared?.category === 'excel';
+    return {
+      category: declared?.category || null,
+      ext: declared?.ext || '.zip',
+      label: declared?.label || 'Office OOXML 文档',
+      matchesDeclaredType: Boolean(isOfficeZip),
+    };
+  }
+
+  if (declared && (declared.category === 'text' || declared.category === 'markdown' || declared.ext === '.csv' || declared.ext === '.obj' || declared.ext === '.gltf' || declared.ext === '.stl' || declared.ext === '.fbx')) {
+    return {
+      category: declared.category,
+      ext: declared.ext,
+      label: declared.label,
+      matchesDeclaredType: true,
+    };
+  }
+
+  return {
+    category: declared?.category || null,
+    ext: declared?.ext || null,
+    label: declared?.label || '未知文件格式',
+    matchesDeclaredType: false,
+  };
+}
+
+/**
  * Formats byte count into human-readable KB / MB string.
  */
 export function formatByteSize(bytes: number): string {
@@ -113,6 +200,10 @@ export function formatByteSize(bytes: number): string {
 export function extractFileNameFromUrl(rawUrl: string): string {
   const trimmed = (rawUrl || '').trim();
   if (!trimmed) return 'remote.dwg';
+  const ensureSupportedOrDwgFallback = (candidate: string): string => {
+    if (isSupportedFileName(candidate)) return candidate;
+    return `${candidate}.dwg`;
+  };
   try {
     const parsed = new URL(trimmed, 'http://localhost');
 
@@ -123,9 +214,7 @@ export function extractFileNameFromUrl(rawUrl: string): string {
       const segments = decodedQuery.split(/[\\/]/).filter(Boolean);
       const last = segments[segments.length - 1];
       if (last) {
-        return last.toLowerCase().endsWith('.dwg') || last.toLowerCase().endsWith('.gz')
-          ? last
-          : `${last}.dwg`;
+        return ensureSupportedOrDwgFallback(last);
       }
     }
 
@@ -133,14 +222,14 @@ export function extractFileNameFromUrl(rawUrl: string): string {
     const segments = parsed.pathname.split('/').filter(Boolean);
     const lastSegment = segments.length > 0 ? decodeURIComponent(segments[segments.length - 1]) : '';
     if (lastSegment && lastSegment !== 'stream') {
-      return lastSegment.toLowerCase().endsWith('.dwg') ? lastSegment : `${lastSegment}.dwg`;
+      return ensureSupportedOrDwgFallback(lastSegment);
     }
   } catch {
     const cleanPath = trimmed.split('?')[0].split('#')[0];
     const parts = cleanPath.split('/').filter(Boolean);
     if (parts.length > 0) {
       const name = parts[parts.length - 1];
-      return name.toLowerCase().endsWith('.dwg') ? name : `${name}.dwg`;
+      return ensureSupportedOrDwgFallback(name);
     }
   }
   return 'remote.dwg';
@@ -176,13 +265,14 @@ export function resolveMinioDwgUrl(
     return trimmed;
   }
 
-  // 5. Auto-append .dwg extension if missing for relative paths (e.g. drawings/dwg/示例图纸一 -> .dwg)
+  // 5. Auto-append .dwg extension only when relative path has no extension (preserve .pdf/.docx/.xlsx/.glb etc.)
+  const lastSegment = trimmed.split('/').pop() || '';
   if (
     trimmed.includes('/') &&
     !trimmed.startsWith('http://') &&
     !trimmed.startsWith('https://') &&
-    !trimmed.toLowerCase().endsWith('.dwg') &&
-    !trimmed.toLowerCase().endsWith('.gz') &&
+    !isSupportedFileName(trimmed) &&
+    !lastSegment.includes('.') &&
     !trimmed.includes('?')
   ) {
     trimmed = `${trimmed}.dwg`;

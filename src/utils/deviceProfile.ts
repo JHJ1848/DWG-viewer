@@ -77,11 +77,13 @@ export function getDeviceMemoryProfile(manualDefenseOverride?: boolean): DeviceM
     };
   }
 
+  const rawDpr = typeof window !== 'undefined' ? window.devicePixelRatio || 2.0 : 2.0;
   return {
     isIos,
     isMobile,
     deviceMemoryGb: navMemory,
-    targetPixelRatio: typeof window !== 'undefined' ? window.devicePixelRatio || 2.0 : 3.0,
+    // [11_agent_refactor Phase0] 钳制非防御模式 DPR 上限（移动端 1.5 / 桌面端 2.0），防止 3x/4x 高分屏帧缓冲显存暴涨
+    targetPixelRatio: isMobile ? Math.min(rawDpr, 1.5) : Math.min(rawDpr, 2.0),
     adaptiveChunkSize: 1500,
     streamChunkInterval: 25,
     streamYieldMs: 0,
@@ -145,16 +147,15 @@ export function calculateAdaptiveChunkSize(
   const byteLength = criteria.byteLength ?? 0;
   const entityCount = criteria.entityCount ?? 0;
 
-  // Heavy drawing conditions on Desktop & high-RAM Android (50MB+ or >15,000 entities)
-  // Use chunk size 1500: Each batch of 1500 entities takes ~12ms (well under the 50ms Long Task limit),
-  // keeping 60fps UI responsiveness while avoiding excessive 200-chunk redraw churn that caused 30s delay!
+  // [11_agent_refactor Phase0] 修正中/大图分片倒挂：文件/图元越大分片越小，以保持主线程 60fps 响应并避免阻塞增量 GC
+  // Heavy drawing conditions (>= 15MB or >= 15,000 entities) -> 800
   if (byteLength >= 15 * 1024 * 1024 || entityCount >= 15000) {
-    return activeProfile.adaptiveChunkSize;
+    return Math.min(activeProfile.adaptiveChunkSize, 800);
   }
-  // Medium-large drawing conditions (5MB~15MB or >5,000 entities)
+  // Medium-large drawing conditions (5MB~15MB or 5,000~14,999 entities) -> 1200
   if (byteLength >= 5 * 1024 * 1024 || entityCount >= 5000) {
     return Math.min(activeProfile.adaptiveChunkSize, 1200);
   }
-  // Standard/lightweight drawings -> Default chunk size from active profile
+  // Standard/lightweight drawings -> Default chunk size from active profile (1500)
   return activeProfile.adaptiveChunkSize;
 }

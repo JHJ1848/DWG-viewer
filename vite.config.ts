@@ -3,6 +3,7 @@ import react from '@vitejs/plugin-react';
 import path from 'path';
 import { readdirSync } from 'node:fs';
 import {defineConfig} from 'vite';
+import { cadExport } from './scripts/cad-export';
 
 export default defineConfig(({ command }) => {
   if (command === 'build') {
@@ -14,7 +15,9 @@ export default defineConfig(({ command }) => {
   return {
     // [03_ui_design] 统一绝对路径基准，与 HTML5 History 深层路由完全解耦，彻底根除深层子路由下 ./assets 相对路径 404 白屏
     base: '/',
-    plugins: [react(), tailwindcss()],
+    plugins: [react(), tailwindcss(), { name:'dwg-local-copy', apply:'serve', configureServer(server){
+      if (!server.config.server.middlewareMode) server.middlewares.use(cadExport() as any);
+    }}],
     resolve: {
       alias: {
         '@': path.resolve(__dirname, '.'),

@@ -264,3 +264,45 @@ button:focus-visible, summary:focus-visible, input:focus-visible, select:focus-v
 .memory-tip-host::after { content: ''; position: absolute; width: 36px; height: 9px; bottom: 0; pointer-events: none; }
 .memory-tip-host:hover::after { pointer-events: auto; }
 .memory-tip p { background: #303033; border-radius: 7px; padding: 8px 10px; margin-top: 6px; color: #dedee1; }
+
+/* Keep navigation and resource readings on one row while working on a drawing. */
+.app-toolbar .toolbar-monitor{display:flex;align-items:center;margin-left:auto}
+.app-toolbar .toolbar-monitor .resource-meter{background:transparent;border:0}
+.app-toolbar .toolbar-more{display:none;color:#ddd;border-radius:7px;align-items:center;cursor:pointer}
+.app-toolbar[data-drawing=true]{flex-wrap:nowrap}
+.app-toolbar[data-drawing=true] [data-section=display]{flex-shrink:1}
+.app-toolbar[data-drawing=true] .toolbar-filename{min-width:0}
+@media (max-width:1110px){
+  .app-toolbar[data-drawing=true] .toolbar-more{display:flex}
+  .app-toolbar[data-drawing=true] [data-section=config]{
+    position:absolute;right:8px;top:calc(100% + 5px);padding:5px;border:1px solid #ffffff24;
+    border-radius:11px;box-shadow:0 6px 22px #0008;background:#232426;max-width:calc(100% - 16px)
+  }
+  .app-toolbar[data-drawing=true][data-more=false] [data-section=config]{display:none}
+  .app-toolbar[data-drawing=true] .toolbar-filename{max-width:28vw}
+}
+@media (max-width:860px){
+  .app-toolbar[data-drawing=true]{padding-inline:8px;min-height:46px;padding-block:4px}
+  .app-toolbar[data-drawing=true] [data-testid=nav-home-btn] span,
+  .app-toolbar[data-drawing=true] [data-testid=gzip-status-badge],
+  .app-toolbar[data-drawing=true] .toolbar-filename+span{display:none}
+  .app-toolbar[data-drawing=true] .resource-meter{margin:0;padding-inline:4px}
+}
+@media (max-width:660px){
+  .app-toolbar[data-drawing=true] [data-section=interaction]{
+    position:absolute;right:8px;top:calc(100% + 5px);padding:5px;border:1px solid #ffffff24;
+    border-radius:11px 11px 0 0;background:#232426;justify-content:space-around;min-height:49px;
+  }
+  .app-toolbar[data-drawing=true][data-more=true] :is([data-section=config],[data-section=interaction]){width:min(290px,calc(100% - 16px));justify-content:space-around}
+  .app-toolbar[data-drawing=true] [data-section=config]{top:calc(100% + 54px);border-radius:0 0 11px 11px;border-top:none}
+  .app-toolbar[data-drawing=true][data-more=false] [data-section=interaction]:not(:has(.source-menu)){display:none}
+  .app-toolbar[data-drawing=true] [data-section=interaction]:has(.source-menu){display:contents}
+  .app-toolbar[data-drawing=true] [data-section=interaction]:has(.source-menu)>div:not(:has(.source-menu)),
+  .app-toolbar[data-drawing=true] [data-section=interaction]:has(.source-menu) button[data-testid^="source-tab-"]{display:none}
+  .app-toolbar[data-drawing=true] .toolbar-filename{max-width:44vw}
+  .app-toolbar[data-drawing=true] .resource-meter{font-size:11px;gap:4px}
+  .app-toolbar[data-drawing=true] .resource-meter span+span{padding-left:5px}
+}
+@media(max-width:660px) and (pointer:coarse){
+  .app-toolbar[data-drawing=true] [data-section=config]{top:calc(100% + 61px)}
+}

@@ -1,5 +1,6 @@
 ﻿import crypto from 'crypto';
 import express from 'express';
+import { cadExport } from './scripts/cad-export';
 import fs from 'fs';
 import http from 'http';
 import https from 'https';
@@ -921,6 +922,8 @@ export async function startServer(customPort?: number): Promise<{ app: express.E
     }
     next();
   });
+
+  app.use(cadExport());
 
   // 0.0b [02_dwg_parser] 局域网真实IP探测接口 (供前端一键分享真实内网链接)
   app.get('/api/network-info', (_req, res) => {

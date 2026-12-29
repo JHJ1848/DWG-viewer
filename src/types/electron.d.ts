@@ -61,6 +61,12 @@ export interface ElectronBridgeAPI {
     filters?: ElectronDialogFilter[];
     buffer: ArrayBuffer;
   }) => Promise<ElectronSaveFileResult>;
+  /** CAD 副本仅可写入用户选择的新路径，禁止覆盖已有文件。 */
+  saveCadCopy?: (payload: {
+    defaultFileName: string;
+    buffer: ArrayBuffer;
+    format: 'dwg' | 'dxf';
+  }) => Promise<{ok:boolean; canceled?:boolean; error?:string}>;
   /** 打开原生文件夹对话框选择自定义工作区目录 */
   selectDirectory: () => Promise<string | null>;
   /** 获取本地内嵌 Express 服务基础 URL */

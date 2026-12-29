@@ -1,3 +1,11 @@
+import { StartDrawing } from './editor/StartDrawing';
+import { ApplicationService, tr } from './editor/ApplicationService';
+import { check, listPage, OperationError } from './editor/OperationRegistry';
+import { bindReviewHost, isReviewFrame } from './editor/reviewHost';
+import { Studio } from './editor/Studio';
+import { OperationFeedback } from './editor/OperationFeedback';
+import { DecisionLayer } from './editor/DecisionLayer';
+import { FilePlus2, DraftingCompass, Ellipsis } from 'lucide-react';
 import { version as appVersion } from '../package.json';
 import { Capacitor } from '@capacitor/core';
 import { useLanguage, setLanguage } from './utils/language';
@@ -47,7 +55,6 @@ import {
 import { formatByteSize, validateDwgOrCacheFileName } from './utils/dwgValidation';
 import { detectGpuHardware, GpuHardwareInfo } from './utils/webglCompatibility';
 import {
-  findGzipCacheByFileName,
   LocalGzipCacheMeta,
 } from './utils/dwgLocalCacheStore';
 import { normalizeDwgFileNameForConverter } from './utils/dwgGzipCache';
@@ -171,7 +178,17 @@ export default function App() {
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const engineRef = useRef<DwgViewerEngine | null>(null);
 
+  const [studio]=useState(()=>new ApplicationService());
+  const embedded=isReviewFrame();
+  const [grantClosed,setGrantClosed]=useState(false);
   const initialRoute = getInitialRouteState();
+  useEffect(()=>{
+    if(embedded)return;
+    const stop=studio.connect();
+    const guard=(e:BeforeUnloadEvent)=>{if(studio.dirty||studio.draft){e.preventDefault();e.returnValue=true}};
+    window.addEventListener('beforeunload',guard);
+    return ()=>{stop();window.removeEventListener('beforeunload',guard)};
+  },[studio,embedded]);
 
   // 视图层级：'home' 展示首页三组文件工作台，'viewer' 展示全屏 CAD 预览画布
   const [viewMode, setViewMode] = useState<AppViewMode>(() =>
@@ -319,6 +336,7 @@ export default function App() {
     };
 
     const handleKeyDownCapture = (e: KeyboardEvent) => {
+      if (document.querySelector('[data-cad-studio]')) return;
       if (document.querySelector('dialog[open]') || e.target instanceof HTMLElement && e.target.closest('button, summary, [role="dialog"]')) return;
       if (e.code === 'Space') {
         if (isTypingInInput()) return;
@@ -411,6 +429,7 @@ export default function App() {
     return getDeviceMemoryProfile().defenseModeEnabled;
   });
   const [showCachePanel, setShowCachePanel] = useState<boolean>(false);
+  const [moreTools,setMoreTools]=useState(false);
   const [cacheEntries, setCacheEntries] = useState<LocalGzipCacheMeta[]>([]);
   const [loadedMeta, setLoadedMeta] = useState<DwgLoadedMeta>({
     fileName: initialRoute.filePath || '未选择图纸',
@@ -439,10 +458,16 @@ export default function App() {
    */
   const detailRoute = useRef<DwgRouteState | null>(null);
   const detailReady = useRef(false);
+  const loadedRoute = useRef<DwgRouteState | null>(null);
   const syncBrowserRouteUrl = useCallback(
     (route: DwgRouteState, replace = false) => {
       if (typeof window === 'undefined') return;
-      const targetUrl = buildDwgRouteUrl(route);
+      let targetUrl = buildDwgRouteUrl(route);
+      const variant = new URLSearchParams(window.location.search).get('variant');
+      if (replace && targetUrl === '/builtin/canteen.dwg' &&
+          window.location.pathname === targetUrl && variant && /^[ABC]$/.test(variant)) {
+        targetUrl += '?variant=' + variant;
+      }
       if (route.mode !== 'home') {
         if (!replace && (!detailRoute.current || buildDwgRouteUrl(detailRoute.current) !== targetUrl)) {
           detailReady.current = false;
@@ -469,49 +494,26 @@ export default function App() {
     return true;
   }, [syncBrowserRouteUrl]);
 
-  /**
-   * [03_ui_design] 复制当前图纸分享链接至剪贴板，自动解析真实局域网 IP+Port 杜绝 localhost / file://
-   */
+  // Share the same origin the user can actually reach. A route never embeds private draft data.
   const handleCopyShareUrl = useCallback(async () => {
-    if (typeof window === 'undefined') return;
-    let shareUrl = window.location.href;
-    try {
-      const res = await fetch('/api/network-info');
-      if (res.ok) {
-        const info = await res.json();
-        if (info?.ip && info.ip !== '127.0.0.1') {
-          try {
-            const u = new URL(shareUrl);
-            u.hostname = info.ip;
-            if (info.port) u.port = String(info.port);
-            shareUrl = u.toString();
-          } catch {
-            const path = window.location.pathname.startsWith('/')
-              ? window.location.pathname
-              : `/${window.location.pathname}`;
-            shareUrl = `http://${info.ip}:${info.port || 3000}${path}${window.location.search}`;
-          }
-        }
-      }
-    } catch (err) {
-      console.warn('[Share] Failed to resolve LAN IP, fallback to current URL:', err);
-    }
-    try {
+    const route=loadedRoute.current;
+    check(route&&detailReady.current,'NO_DOCUMENT');
+    check(!studio.template&&!(route.mode==='local'&&!route.fingerprint),'SOURCE_REQUIRED');
+    const url=new URL(buildDwgRouteUrl(route),window.location.origin);
+    if(route.mode==='builtin'&&studio.variant)url.searchParams.set('variant',studio.variant);
+    const shareUrl=url.toString();
+    try{
       await navigator.clipboard.writeText(shareUrl);
-      setCopiedShareUrl(true);
-      setTimeout(() => setCopiedShareUrl(false), 2000);
-    } catch {
-      // Fallback textarea copy
-      const input = document.createElement('input');
-      input.value = shareUrl;
+    }catch{
+      const input=document.createElement('input');input.value=shareUrl;
       document.body.appendChild(input);
-      input.select();
-      document.execCommand('copy');
-      input.remove();
-      setCopiedShareUrl(true);
-      setTimeout(() => setCopiedShareUrl(false), 2000);
+      try{input.select();check(document.execCommand('copy'),'COPY_FAILED')}
+      finally{input.remove()}
     }
-  }, []);
+    setCopiedShareUrl(true);
+    setTimeout(()=>setCopiedShareUrl(false),2000);
+    return {copied:true};
+  },[studio]);
 
   /**
    * 构造 MinIO S3 自定义连接请求头。只有主动保存设置时才持久化配置。
@@ -622,8 +624,10 @@ export default function App() {
           setWorkspaceConfigFile(data.configFilePath);
         }
       }
+      return true;
     } catch (err) {
       console.warn('[App] Failed to fetch workspace samples, using fallback:', err);
+      return false;
     } finally {
       setIsScanningSamples(false);
     }
@@ -646,7 +650,7 @@ export default function App() {
       const data = await res.json();
       if (!res.ok) {
         setErrorBanner(data?.error || '切换工作区目录失败');
-        return;
+        return false;
       }
       if (Array.isArray(data.samples)) {
         setSamples(data.samples);
@@ -663,14 +667,16 @@ export default function App() {
         setWorkspaceConfigFile(data.configFilePath);
       }
       setShowWorkspaceModal(false);
+      return true;
     } catch (err: any) {
       const isFailedToFetch =
         err?.message?.includes('Failed to fetch') || err?.message?.includes('NetworkError');
       setErrorBanner(
         isFailedToFetch
-          ? '无法连接本地后台服务（请检查 3000 端口或确认服务已启动）'
+          ? tr('本地服务未连接','Local service unavailable')
           : err?.message || '切换工作区目录请求异常'
       );
+      return false;
     } finally {
       setIsScanningSamples(false);
     }
@@ -681,15 +687,11 @@ export default function App() {
    */
   const handleSelectWorkspaceFolder = useCallback(async () => {
     if (typeof window !== 'undefined' && window.electronAPI?.selectDirectory) {
-      try {
-        const picked = await window.electronAPI.selectDirectory();
-        if (picked) {
-          setCustomWorkspaceInput(picked);
-          void handleSwitchWorkspaceDir(picked);
-        }
-      } catch (err) {
-        console.warn('[Workspace] selectDirectory cancelled or failed:', err);
-      }
+      const picked=await window.electronAPI.selectDirectory();
+      check(picked,'CANCELLED');
+      setCustomWorkspaceInput(picked);
+      check(await handleSwitchWorkspaceDir(picked),'WORKSPACE_FAILED');
+      return {changed:true};
     } else {
       // 纯 Web 环境：聚焦工作台自定义路径输入框或展开面板
       const el = document.getElementById('home-custom-workspace-input');
@@ -749,7 +751,7 @@ export default function App() {
             error: data.configured === false ? undefined : data.error || `HTTP ${res.status}`,
             files: [],
           });
-          return;
+          return false;
         }
 
         const remoteFiles: MinioRemoteFileItem[] = Array.isArray(data.files) ? data.files : [];
@@ -762,11 +764,12 @@ export default function App() {
           prefix: data.prefix || 'dwg/',
           files: remoteFiles,
         });
+        return true;
       } catch (err: any) {
         const isFailedToFetch =
           err?.message?.includes('Failed to fetch') || err?.message?.includes('NetworkError');
         const errorDesc = isFailedToFetch
-          ? '本地后端服务通信异常或未就绪（请检查 3000 端口）'
+          ? tr('本地服务未连接','Local service unavailable')
           : err?.message || 'MinIO 连通性探测失败';
         setMinioStatus((prev) => ({
           ...prev,
@@ -775,6 +778,7 @@ export default function App() {
           error: errorDesc,
           files: [],
         }));
+        return false;
       }
     },
     [getMinioHeaders, minioBucket]
@@ -801,10 +805,11 @@ export default function App() {
         ? customHeaders
         : { ...getMinioHeaders(finalUrl), ...(customHeaders || {}) };
 
-      await engineRef.current?.loadFromUrl(finalUrl, {
+      const ok=await engineRef.current?.loadFromUrl(finalUrl, {
         headers: mergedHeaders,
         bypassCache,
       });
+      check(ok,'OPEN_FAILED');return {opened:true,documentId:studio.documentId};
     },
     [urlInput, getMinioHeaders]
   );
@@ -828,13 +833,10 @@ export default function App() {
         workspaceDir: isDef ? undefined : dir,
       };
       if (resumeDetail(route)) return;
+      if(!await studio.allowSwitch()){resumeDetail();throw new OperationError('CANCELLED')}
       syncBrowserRouteUrl(route);
 
-      if (matchedCache) {
-        await engineRef.current?.loadFromCachedFingerprint(matchedCache.fingerprint);
-      } else {
-        await handleLoadUrl(item.url);
-      }
+      await handleLoadUrl(item.url);
     },
     [handleLoadUrl, syncBrowserRouteUrl]
   );
@@ -906,13 +908,10 @@ export default function App() {
         minioEndpoint: minioEndpointRef.current,
       };
       if (resumeDetail(route)) return;
+      if(!await studio.allowSwitch()){resumeDetail();throw new OperationError('CANCELLED')}
       syncBrowserRouteUrl(route);
 
-      if (matchedCache) {
-        await engineRef.current?.loadFromCachedFingerprint(matchedCache.fingerprint);
-      } else {
-        await handleLoadUrl(cleanMinioPath);
-      }
+      await handleLoadUrl(cleanMinioPath);
     },
     [handleLoadUrl, minioBucket, recordMinioHistoryPath, syncBrowserRouteUrl]
   );
@@ -934,9 +933,10 @@ export default function App() {
         fingerprint: cacheItem.fingerprint,
       };
       if (resumeDetail(route)) return;
+      if(!await studio.allowSwitch()){resumeDetail();throw new OperationError('CANCELLED')}
       syncBrowserRouteUrl(route);
 
-      await engineRef.current?.loadFromCachedFingerprint(cacheItem.fingerprint);
+      check(await engineRef.current?.loadFromCachedFingerprint(cacheItem.fingerprint),'OPEN_FAILED');
     },
     [syncBrowserRouteUrl]
   );
@@ -951,9 +951,10 @@ export default function App() {
       const validation = validateDwgOrCacheFileName(file.name);
       if (!validation.valid) {
         setErrorBanner(validation.reason || '仅支持 .dwg 图纸或 .dwg.cache.gz 压缩缓存文件');
-        return;
+        throw new OperationError('INVALID_FILE');
       }
       setViewMode('viewer');
+      if(!await studio.allowSwitch()){resumeDetail();throw new OperationError('CANCELLED')}
       const cleanName = normalizeDwgFileNameForConverter(file.name);
       syncBrowserRouteUrl({
         mode: 'local',
@@ -981,7 +982,8 @@ export default function App() {
           console.warn('[LocalUpload] Failed to persist file to workspace:', uploadErr);
         }
       }
-      await engineRef.current?.loadFromBuffer(file.name, buffer);
+      check(await engineRef.current?.loadFromBuffer(file.name, buffer),'OPEN_FAILED');
+      return {opened:true,documentId:studio.documentId};
     },
     [fetchSamples, saveToWorkspace, syncBrowserRouteUrl]
   );
@@ -993,7 +995,7 @@ export default function App() {
     if (typeof window !== 'undefined' && window.electronAPI?.openDwgFileDialog) {
       try {
         const opened = await window.electronAPI.openDwgFileDialog();
-        if (!opened) return;
+        check(opened&&await studio.allowSwitch(),'CANCELLED');
         setErrorBanner(null);
         setSourceMode('local');
         setViewMode('viewer');
@@ -1021,13 +1023,15 @@ export default function App() {
             console.warn('[LocalUpload] Failed to persist electron file to workspace:', uploadErr);
           }
         }
-        await engineRef.current?.loadFromBuffer(opened.fileName, opened.buffer);
-        return;
-      } catch {
+        check(await engineRef.current?.loadFromBuffer(opened.fileName, opened.buffer),'OPEN_FAILED');
+        return {opened:true,documentId:studio.documentId};
+      } catch (e) {
+        if(e instanceof OperationError)throw e;
         // Fallback to standard input
       }
     }
     fileInputRef.current?.click();
+    return {requested:true};
   }, [fetchSamples, saveToWorkspace, syncBrowserRouteUrl]);
 
   /**
@@ -1037,7 +1041,7 @@ export default function App() {
     const exported = await engineRef.current?.exportGzipCacheFile(fingerprint);
     if (!exported) {
       setErrorBanner('当前图纸尚未生成本地 Gzip 缓存记录');
-      return;
+      throw new OperationError('UNKNOWN_CACHE');
     }
     const copyBuffer = new Uint8Array(exported.gzBytes.byteLength);
     copyBuffer.set(exported.gzBytes);
@@ -1066,6 +1070,7 @@ export default function App() {
       }
 
       if (resumeDetail(route)) return;
+      if(!await studio.allowSwitch()){resumeDetail();return}
       detailRoute.current = route;
       detailReady.current = false;
       setHasLoadedAnyDrawing(false);
@@ -1106,6 +1111,9 @@ export default function App() {
         return;
       }
 
+      if(route.mode==='local'&&route.filePath==='studio-blank.dwg'&&!route.fingerprint){
+        await engineRef.current?.loadFromUrl('/templates/studio-blank.dwg',{fileName:route.filePath,bypassCache:true});return;
+      }
       if (route.mode === 'local' && route.filePath) {
         setSourceMode('local');
         if (isInitialMount) {
@@ -1115,23 +1123,14 @@ export default function App() {
           const ok = await engineRef.current?.loadFromCachedFingerprint(route.fingerprint);
           if (ok) return;
         }
-        const matched = await findGzipCacheByFileName(route.filePath);
-        if (matched && matched.fingerprint) {
-          syncBrowserRouteUrl(
-            {
-              mode: 'local',
-              filePath: route.filePath,
-              fingerprint: matched.fingerprint,
-            },
-            true
-          );
-          const ok = await engineRef.current?.loadFromCachedFingerprint(matched.fingerprint);
-          if (ok) return;
+        if(!route.fingerprint){
+          setProgress(prev=>({...prev,isLoading:false}));
+          if(studio.documentId&&loadedRoute.current){
+            detailRoute.current=loadedRoute.current;detailReady.current=true;
+            setHasLoadedAnyDrawing(true);syncBrowserRouteUrl(loadedRoute.current,true);
+          }else{setViewMode('home');syncBrowserRouteUrl({mode:'home'},true)}
+          setErrorBanner(tr('缺少版本标识，请重新选择本地图纸。','Missing revision. Choose the local drawing again.'));
         }
-        setProgress((prev) => ({ ...prev, isLoading: false }));
-        setErrorBanner(
-          `未找到本地图纸 "${route.filePath}" 的共享缓存记录，请点击「选择本地文件」重新上传该图纸。`
-        );
       }
     },
     [getMinioHeaders, syncBrowserRouteUrl]
@@ -1142,8 +1141,12 @@ export default function App() {
     if (engineRef.current || !viewportContainerRef.current) return;
 
     const engine = new DwgViewerEngine({
+      privateSession: embedded,
+      beforeLoad: () => studio.beforeLoad(),
+      onSceneRelease: () => studio.releaseScene(),
       onProgress: (state) => setProgress(state),
       onLoaded: (meta) => {
+        studio.attach(meta);
         detailReady.current = true;
         setLoadedMeta(meta);
         setHasLoadedAnyDrawing(true);
@@ -1151,29 +1154,31 @@ export default function App() {
           setUrlInput(meta.sourceUrl);
         }
         // 当处于 local 模式且解析/解压完成获得 fingerprint 时，自动将 ?fp= 补齐到地址栏以便分享
-        if (detailRoute.current?.mode === 'local' && meta.cacheInfo?.fingerprint) {
-          if (getInitialRouteState().mode === 'home') {
-            detailRoute.current = { ...detailRoute.current, fingerprint: meta.cacheInfo.fingerprint };
-            return;
-          }
-          syncBrowserRouteUrl(
-            {
-              mode: 'local',
-              filePath: meta.fileName,
-              fingerprint: meta.cacheInfo.fingerprint,
-            },
-            true
-          );
+        if (!embedded && detailRoute.current?.mode === 'local' && !studio.template && meta.cacheInfo?.fingerprint) {
+          detailRoute.current = { ...detailRoute.current, filePath:meta.fileName, fingerprint: meta.cacheInfo.fingerprint };
+          if(getInitialRouteState().mode!=='home')syncBrowserRouteUrl(detailRoute.current,true);
         }
+        loadedRoute.current=detailRoute.current;
       },
       onError: (msg) => {
-        const isFailedToFetch =
-          msg?.includes('Failed to fetch') || msg?.includes('NetworkError');
-        setErrorBanner(
-          isFailedToFetch
-            ? '图纸读取或后台通信异常（请确认后端服务已启动且 3000 端口正常连接）'
-            : msg
-        );
+        const recovered=studio.recover();
+        setProgress(prev=>({...prev,isLoading:false}));
+        if(!embedded){
+          if(recovered&&loadedRoute.current){
+            const route=loadedRoute.current;
+            detailRoute.current=route;detailReady.current=true;
+            setHasLoadedAnyDrawing(true);
+            setSourceMode(route.mode==='local'?'local':route.mode==='minio'?'minio':'builtin');
+            setViewMode('viewer');syncBrowserRouteUrl(route,true);
+            if(studio.meta)setLoadedMeta(studio.meta);
+          }else{
+            detailReady.current=false;detailRoute.current=null;loadedRoute.current=null;
+            setLoadedMeta({fileName:tr('未选择图纸','No drawing'),fileSizeLabel:'--',versionLabel:'AutoCAD DWG'});
+            setHasLoadedAnyDrawing(false);setViewMode('home');syncBrowserRouteUrl({mode:'home'},true);
+          }
+        }
+        setErrorBanner(msg?.includes('Failed to fetch')||msg?.includes('NetworkError')
+          ?tr('连接失败，请检查图纸来源和服务状态。','Connection failed. Check the file source and service.'):msg);
       },
       onCacheListChanged: (entries) => {
         setCacheEntries(entries);
@@ -1184,12 +1189,13 @@ export default function App() {
             window.location.search,
             window.location.hash
           );
-          if (curRoute.mode === 'local' && curRoute.filePath && !curRoute.fingerprint) {
+          if (!studio.loading && studio.version && curRoute.mode === 'local' && curRoute.filePath && !studio.template && !curRoute.fingerprint) {
             const targetClean = normalizeDwgFileNameForConverter(curRoute.filePath).toLowerCase();
             const matched = entries.find(
-              (e) => normalizeDwgFileNameForConverter(e.fileName).toLowerCase() === targetClean
+              (e) => e.fingerprint==='dwg_3_sha256_'+studio.version && normalizeDwgFileNameForConverter(e.fileName).toLowerCase() === targetClean
             );
             if (matched?.fingerprint) {
+              loadedRoute.current={...curRoute,fingerprint:matched.fingerprint};
               syncBrowserRouteUrl(
                 {
                   mode: 'local',
@@ -1207,24 +1213,32 @@ export default function App() {
     engine.setDefenseMode(defenseMode);
     engine.mount(viewportContainerRef.current);
     engineRef.current = engine;
+    studio.engine=engine;
     (window as any).__cadEngine = engine;
-
-    const startRoute = getInitialRouteState();
-    void executeRouteState(startRoute, true);
-
-    const onPopState = () => {
-      const nextRoute = getInitialRouteState();
-      void executeRouteState(nextRoute, false);
-    };
 
     const parentOrigins = new Set([
       window.location.origin,
       ...(import.meta.env.VITE_EMBED_PARENT_ORIGINS || '').split(',').map((origin: string) => origin.trim()).filter(Boolean),
     ]);
-    const onWindowMessage = (event: MessageEvent) => {
+    if(embedded) {
+      setViewMode('viewer');
+      return bindReviewHost({origins:parentOrigins,
+        open:async(session,bytes)=>{
+          studio.grant=session;
+          return engine.loadFromBuffer(session.fileName,bytes,undefined,true);
+        },
+        invoke:(op,args)=>studio.execute(op,args,'host'),
+        revoke:()=>{studio.revoke();setHasLoadedAnyDrawing(false);setGrantClosed(true);viewportContainerRef.current?.replaceChildren()},
+      });
+    }
+    const startRoute = getInitialRouteState();
+    void executeRouteState(startRoute, true);
+    const onPopState = () => { void executeRouteState(getInitialRouteState(),false) };
+    const onWindowMessage = async (event: MessageEvent) => {
       if (event.source !== window.parent || !parentOrigins.has(event.origin)) return;
       const payload = event.data;
       if (!payload || typeof payload !== 'object') return;
+      if (['LOAD_DWG_BUFFER','LOAD_DWG_GZIP_CACHE','LOAD_DWG_URL'].includes(payload.type)&&!await studio.allowSwitch())return;
       if (payload.type === 'LOAD_DWG_URL' && typeof payload.url === 'string') {
         setErrorBanner(null);
         setViewMode('viewer');
@@ -1287,13 +1301,15 @@ export default function App() {
 
   // 初次扫描工作区图纸与 MinIO 状态
   useEffect(() => {
+    if(embedded)return;
     void fetchSamples(initialRoute.workspaceDir);
     void checkMinioStatus(initialRoute.minioEndpoint);
   }, [fetchSamples, checkMinioStatus]);
 
   // 点击外部或按 Escape 关闭下拉菜单
   useEffect(() => {
-    if (!showSampleDropdown && !showMinioDropdown && !showMinioHistoryDropdown && !showLocalDropdown) return;
+    if (!showSampleDropdown&&!showMinioDropdown&&!showMinioHistoryDropdown&&!showLocalDropdown&&
+      !showWorkspaceModal&&!showMinioConfigBar)return;
     const handleOutsideClick = (e: MouseEvent) => {
       if (
         showSampleDropdown &&
@@ -1325,7 +1341,7 @@ export default function App() {
       }
     };
     const handleKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') {
+      if (e.key === 'Escape'&&!document.querySelector('dialog[open]')) {
         setShowSampleDropdown(false);
         setShowMinioDropdown(false);
         setShowMinioHistoryDropdown(false);
@@ -1340,7 +1356,7 @@ export default function App() {
       window.removeEventListener('mousedown', handleOutsideClick);
       window.removeEventListener('keydown', handleKeyDown);
     };
-  }, [showSampleDropdown, showMinioDropdown, showMinioHistoryDropdown, showLocalDropdown]);
+  }, [showSampleDropdown, showMinioDropdown, showMinioHistoryDropdown, showLocalDropdown, showWorkspaceModal, showMinioConfigBar]);
 
   // [03_ui_design] 动态协同浏览器标签页标题：统一项目品牌为 DWG-viewer
   useEffect(() => {
@@ -1360,10 +1376,10 @@ export default function App() {
   }, []);
 
   useEffect(() => {
-    if (!showCachePanel && !showGpuModal) return;
-    const close = () => { setShowCachePanel(false); setShowGpuModal(false); };
+    if (!showCachePanel && !showGpuModal && !moreTools) return;
+    const close = () => { setShowCachePanel(false); setShowGpuModal(false); setMoreTools(false); };
     const outside = (event: PointerEvent) => {
-      if (event.target instanceof Element && !event.target.closest('.utility-popover, [data-utility-trigger]')) close();
+      if (event.target instanceof Element && !event.target.closest('.utility-popover, [data-utility-trigger], [data-section="config"], [data-section="interaction"]')) close();
     };
     const escape = (event: KeyboardEvent) => { if (event.key === 'Escape') close(); };
     document.addEventListener('pointerdown', outside);
@@ -1372,7 +1388,8 @@ export default function App() {
       document.removeEventListener('pointerdown', outside);
       document.removeEventListener('keydown', escape);
     };
-  }, [showCachePanel, showGpuModal]);
+  }, [showCachePanel, showGpuModal,moreTools]);
+  useEffect(()=>{setMoreTools(false)},[viewMode,showWorkspaceModal]);
 
   const activeCache = loadedMeta.cacheInfo;
 
@@ -1380,13 +1397,119 @@ export default function App() {
     const normalized = normalizeDwgFileNameForConverter(name).toLowerCase();
     return cacheEntries.find(entry => normalizeDwgFileNameForConverter(entry.fileName).toLowerCase() === normalized);
   };
+  studio.app=(op,a,caller)=>{
+    const engine=engineRef.current!;
+    const source=a.source||'workspace';
+    const workspace=samples.filter(i=>/\.dwg$/i.test(i.name));
+    const remote=minioStatus.files.filter(i=>/\.dwg$/i.test(i.name));
+    const list=[...workspace.map(i=>({ref:'workspace:'+i.name,name:i.name,size:i.size})),
+      ...remote.map(i=>({ref:'minio:'+i.path,name:i.name,size:i.size})),
+      ...cacheEntries.map(i=>({ref:'cache:'+i.fingerprint,name:i.fileName,size:i.compressedBytes}))];
+    switch(op){
+      case 'page.state':return {page:viewMode};
+      case 'ui.show':{
+        check(['none','cache','gpu','about','workspace','minio','local'].includes(a.target),'UNKNOWN_PANEL');
+        setMoreTools(false);
+        setShowCachePanel(a.target==='cache');setShowGpuModal(a.target==='gpu');setShowAboutModal(a.target==='about');
+        if(a.target==='none'){setShowWorkspaceModal(false);setShowMinioConfigBar(false)}
+        setShowSampleDropdown(a.target==='workspace');setShowMinioDropdown(a.target==='minio');setShowLocalDropdown(a.target==='local');
+        if(['workspace','minio','local'].includes(a.target))setSourceMode(a.target==='workspace'?'builtin':a.target);
+        setShowMinioHistoryDropdown(false);
+        return {target:a.target};
+      }
+      case 'workspace.history':return source==='minio'?minioHistoryPaths.map((item,index)=>({ref:'object-'+index,name:item.split('/').at(-1)})):
+        workspaceHistory.map((dir,index)=>({ref:'folder-'+index,name:dir.split(/[\\/]/).at(-1),active:dir===activeWorkspaceDir}));
+      case 'workspace.switch':{
+        if(!a.ref)return handleSelectWorkspaceFolder();
+        const change=async(dir:string)=>{check(await handleSwitchWorkspaceDir(dir),'WORKSPACE_FAILED');return {changed:true}};
+        if(a.ref==='default')return change('default');
+        const folder=workspaceHistory.find((_,i)=>'folder-'+i===a.ref);
+        check(folder||caller==='user'&&a.path,'UNKNOWN_WORKSPACE');
+        return change(folder??a.path);
+      }
+      case 'minio.open':{
+        const key=minioHistoryPaths.find((_,i)=>'object-'+i===a.ref)||remote.find(i=>'minio:'+i.path===a.ref)?.path;
+        check(key||caller==='user'&&a.path,'UNKNOWN_FILE');
+        return handleOpenMinioDrawing(key??a.path);
+      }
+      case 'minio.history.remove':{
+        const key=minioHistoryPaths.find((_,i)=>'object-'+i===a.ref);
+        check(a.all===true||key,'UNKNOWN_FILE');handleClearMinioHistory(key);return {removed:true};
+      }
+      case 'minio.connection':{
+        check(['test','reset'].includes(a.action),'INVALID_ARGUMENT');
+        if(a.action==='reset'){handleResetMinioConfig();return {reset:true}}
+        return checkMinioStatus(undefined,true).then(ok=>{check(ok,'CONNECTION_FAILED');return {connected:true}});
+      }
+      case 'workspace.list':return listPage(list.filter(i=>i.ref.startsWith(source+':')),a);
+      case 'workspace.refresh':return (source==='minio'?checkMinioStatus():fetchSamples(activeWorkspaceDir)).then(ok=>{check(ok,'REFRESH_FAILED');return {refreshed:true}});
+      case 'workspace.configure':
+        check(['minio','workspace'].includes(source),'INVALID_ARGUMENT');
+        setShowMinioDropdown(false);setShowSampleDropdown(false);setShowLocalDropdown(false);
+        setShowMinioConfigBar(source==='minio');setShowWorkspaceModal(source==='workspace');
+        return {requested:true};
+      case 'document.choose':
+        if(caller==='user'&&a.file instanceof File)return handleLocalFile(a.file);
+        return handleTriggerLocalUpload();
+      case 'document.new':return studio.allowSwitch().then(allowed=>{
+        check(allowed,'CANCELLED');
+        setErrorBanner(null);setViewMode('viewer');setSourceMode('local');
+        syncBrowserRouteUrl({mode:'local',filePath:'studio-blank.dwg'});
+        return engine.loadFromUrl('/templates/studio-blank.dwg',{fileName:'studio-blank.dwg',bypassCache:true}).then(ok=>{
+          check(ok,'OPEN_FAILED');return {documentId:studio.documentId};
+        });
+      });
+      case 'document.open':{
+        if(a.ref==='sample:canteen.dwg'){
+          return handleOpenBuiltinDrawing({...FALLBACK_SAMPLES[0],workspaceDir:'public/samples'}).then(()=>{
+            check(!studio.loading&&studio.documentId&&studio.name==='canteen.dwg','OPEN_FAILED');
+            return {documentId:studio.documentId,revision:studio.revision,fileName:studio.name};
+          });
+        }
+        const file=list.find(i=>i.ref===a.ref);check(file,'UNKNOWN_FILE');
+        const found=workspace.find(i=>'workspace:'+i.name===a.ref);
+        const minio=remote.find(i=>'minio:'+i.path===a.ref);
+        const cached=cacheEntries.find(i=>'cache:'+i.fingerprint===a.ref);
+        return (found?handleOpenBuiltinDrawing(found):minio?handleOpenMinioDrawing(minio.path):handleOpenCachedDrawing(cached!))
+          .then(()=>{check(!studio.loading&&studio.documentId&&studio.name.toLowerCase()===file.name.toLowerCase(),'OPEN_FAILED');
+            return {documentId:studio.documentId,revision:studio.revision,fileName:studio.name}});
+      }
+      case 'document.share':return handleCopyShareUrl();
+      case 'document.reload':check(loadedMeta.sourceUrl,'SOURCE_REQUIRED');
+        return handleLoadUrl(loadedMeta.sourceUrl, undefined, true);
+      case 'navigation.home':setViewMode('home');syncBrowserRouteUrl({mode:'home'});return {page:'home'};
+      case 'navigation.resume':check(resumeDetail(),'NO_DOCUMENT');return {page:'viewer'};
+      case 'settings.read':return {language,defense:defenseMode,saveToWorkspace};
+      case 'settings.update':{
+        if(a.language==='en'||a.language==='zh')setLanguage(a.language);
+        if(typeof a.defense==='boolean'&&a.defense!==defenseMode)toggleDefenseMode();
+        if(typeof a.saveToWorkspace==='boolean')handleToggleSaveToWorkspace(a.saveToWorkspace);
+        return {language:a.language??language,defense:a.defense??defenseMode,saveToWorkspace:a.saveToWorkspace??saveToWorkspace};
+      }
+      case 'cache.list':return listPage(cacheEntries.map(i=>({fingerprint:i.fingerprint,fileName:i.fileName,bytes:i.compressedBytes})),a);
+      case 'cache.export':return handleDownloadGzipFile(a.fingerprint);
+      case 'cache.remove':{
+        check(a.all===true||cacheEntries.some(i=>i.fingerprint===a.fingerprint),'UNKNOWN_CACHE');
+        const ok=caller==='user'?studio.ask({title:a.all?tr('清空全部预览缓存','Clear all previews'):tr('删除预览缓存','Delete preview'),
+          detail:tr('删除后，再次打开需要重新解析原图。','Reopen the original to regenerate the preview.'),danger:true,action:tr('删除','Delete')}):Promise.resolve(true);
+        return ok.then(async allowed=>{
+          check(allowed,'CANCELLED');
+          if(a.all)await engine.clearAllCache();else await engine.removeCacheEntry(a.fingerprint);
+          return {removed:true};
+        });
+      }
+      case 'system.metrics':return Promise.resolve(window.electronAPI?.resourceUsage()).then(usage=>({usage,gpu:engine.getGpuInfo(),profile:engine.getMemoryProfile()}));
+      default:throw new OperationError('UNKNOWN_OPERATION');
+    }
+  };
+  const studioActive=viewMode==='viewer'&&hasLoadedAnyDrawing&&!progress.isLoading&&!!studio.documentId&&!studio.revoked&&!studio.loading;
   return (
     <div
       className="h-dvh-safe w-screen flex flex-col bg-[#111112] text-slate-100 overflow-hidden select-none"
       onDragOver={(e) => {
         e.preventDefault();
         e.stopPropagation();
-        if (!isDraggingOver) setIsDraggingOver(true);
+        if (!embedded&&!isDraggingOver) setIsDraggingOver(true);
       }}
       onDragLeave={(e) => {
         e.preventDefault();
@@ -1397,8 +1520,9 @@ export default function App() {
         e.preventDefault();
         e.stopPropagation();
         setIsDraggingOver(false);
+        if(embedded)return;
         const file = e.dataTransfer?.files?.[0];
-        if (file) void handleLocalFile(file);
+        if(file)studio.run('document.choose',{file});
       }}
     >
       <input
@@ -1409,14 +1533,12 @@ export default function App() {
         className="hidden"
         onChange={(e) => {
           const file = e.target.files?.[0];
-          if (file) void handleLocalFile(file);
+          if(file)studio.run('document.choose',{file});
           e.target.value = '';
         }}
       />
 
-      {/* 顶部导航栏：单行固定比例弹性缩放（绝对杜绝 flex-wrap 换行），三大板块各司其职 */}
-      {/* [03_ui_design] 强制 flex-nowrap 单行锁定，右侧配置区永久靠右（ml-auto shrink-0），文字小屏退避为精致图标 */}
-      <header className="app-toolbar relative z-40 bg-[#1b1b1d] border-b border-white/[0.08] w-full flex items-center justify-between gap-1.5 sm:gap-2 flex-nowrap overflow-x-auto no-scrollbar h-[48px] sm:h-[52px] px-safe pt-safe px-2 sm:px-4 shrink-0">
+      {!embedded && <header data-drawing={studioActive} data-more={moreTools} className="app-toolbar relative z-40 bg-[#1b1b1d] border-b border-white/[0.08] w-full flex items-center justify-between gap-1.5 sm:gap-2 flex-nowrap overflow-x-auto no-scrollbar h-[48px] sm:h-[52px] px-safe pt-safe px-2 sm:px-4 shrink-0">
         {/* === 1. 展示组 (Brand & Status)：品牌 Logo + 图纸状态 + 性能状态 (按内容占宽，长文件名省略) === */}
         <div
           data-section="display"
@@ -1427,8 +1549,7 @@ export default function App() {
             type="button"
             data-testid="nav-home-btn"
             onClick={() => {
-              setViewMode('home');
-              syncBrowserRouteUrl({ mode: 'home' });
+              studio.run('navigation.home');
             }}
             className={`min-h-[32px] sm:min-h-[34px] inline-flex items-center gap-1.5 px-2 py-1 rounded-lg text-xs font-medium border transition-colors shrink-0 ${
               viewMode === 'home'
@@ -1447,7 +1568,7 @@ export default function App() {
           </button>
 
             {hasLoadedAnyDrawing && <>
-              <IconButton label={t("当前图纸")} onClick={() => resumeDetail()}><ArrowUpRight /></IconButton>
+              {viewMode==='home'&&<IconButton label={t("当前图纸")} onClick={()=>studio.run('navigation.resume')}><ArrowUpRight /></IconButton>}
 
           {/* 图纸文件名与大小 Badge */}
           <div className="flex items-center gap-1.5 min-w-0 shrink">
@@ -1455,7 +1576,7 @@ export default function App() {
               className="value-tag toolbar-filename truncate"
               title={loadedMeta.fileName}
             >
-              {loadedMeta.fileName}
+              {studio.template?tr('未命名图纸','Untitled drawing'):loadedMeta.fileName}
             </span>
             {loadedMeta.fileSizeLabel && loadedMeta.fileSizeLabel !== '--' && (
               <span className="hidden sm:inline-block text-[10px] font-mono text-slate-400 bg-[#242426] border border-white/[0.08] px-1.5 py-0.5 rounded shrink-0">
@@ -1468,7 +1589,7 @@ export default function App() {
           {activeCache && (
             <button
               type="button"
-              data-utility-trigger aria-expanded={showCachePanel} onClick={() => { setShowGpuModal(false); setShowCachePanel(v => !v); }}
+              data-utility-trigger aria-expanded={showCachePanel} onClick={()=>studio.run('ui.show',{target:showCachePanel?'none':'cache'})}
               data-testid="gzip-status-badge"
               className="inline-flex min-h-[32px] items-center gap-1.5 px-2 py-1 rounded-lg text-[11px] font-mono bg-[#242426] hover:bg-[#303033] text-emerald-300 border border-white/[0.08] transition-colors shrink-0"
               title={`缓存与性能详情: ${
@@ -1499,12 +1620,7 @@ export default function App() {
             <button
               type="button"
               data-testid="source-tab-builtin"
-              onClick={() => {
-                setSourceMode('builtin');
-                setShowSampleDropdown((v) => !v);
-                setShowMinioDropdown(false);
-                setShowLocalDropdown(false);
-              }}
+              onClick={()=>studio.run('ui.show',{target:showSampleDropdown?'none':'workspace'})}
               className={`min-h-[32px] sm:min-h-[34px] flex items-center gap-1.5 px-2.5 sm:px-3 py-1.5 rounded-lg text-xs font-medium transition-colors shrink-0 ${
                 sourceMode === 'builtin' || showSampleDropdown
                   ? 'bg-[#303033] text-white border border-white/10'
@@ -1527,7 +1643,7 @@ export default function App() {
                       disabled={isScanningSamples}
                       onClick={(e) => {
                         e.stopPropagation();
-                        void fetchSamples(activeWorkspaceDir);
+                        studio.run('workspace.refresh',{source:'workspace'});
                       }}
                       className="p-1 rounded hover:bg-white/10 text-slate-300 hover:text-white transition-colors"
                       title={t("刷新图纸")}
@@ -1537,8 +1653,7 @@ export default function App() {
                     <button
                       type="button"
                       onClick={() => {
-                        setShowSampleDropdown(false);
-                        setShowWorkspaceModal((v) => !v);
+                        studio.run('workspace.configure',{source:'workspace'});
                       }}
                       className="text-sky-400 hover:text-sky-300 font-medium text-[11px]"
                     >
@@ -1566,7 +1681,7 @@ export default function App() {
                           type="button"
                           onClick={() => {
                             setShowSampleDropdown(false);
-                            void handleOpenBuiltinDrawing(item, matchedCache);
+                            studio.run('document.open',{ref:'workspace:'+item.name});
                           }}
                           className={`w-full text-left px-2.5 py-2 rounded-lg text-xs flex items-center justify-between gap-2 transition-colors ${
                             isSelected
@@ -1601,12 +1716,7 @@ export default function App() {
             <button
               type="button"
               data-testid="source-tab-minio"
-              onClick={() => {
-                setSourceMode('minio');
-                setShowMinioDropdown((v) => !v);
-                setShowSampleDropdown(false);
-                setShowLocalDropdown(false);
-              }}
+              onClick={()=>studio.run('ui.show',{target:showMinioDropdown?'none':'minio'})}
               className={`min-h-[32px] sm:min-h-[34px] flex items-center gap-1.5 px-2.5 sm:px-3 py-1.5 rounded-lg text-xs font-medium transition-colors shrink-0 ${
                 sourceMode === 'minio' || showMinioDropdown
                   ? 'bg-[#303033] text-white border border-white/10'
@@ -1639,8 +1749,7 @@ export default function App() {
                     type="button"
                     data-testid="toggle-minio-config-btn"
                     onClick={() => {
-                      setShowMinioDropdown(false);
-                      setShowMinioConfigBar(true);
+                      studio.run('workspace.configure',{source:'minio'});
                     }}
                     className="text-sky-400 hover:text-sky-300 font-medium text-[11px] flex items-center gap-1 shrink-0"
                   >
@@ -1655,7 +1764,7 @@ export default function App() {
                   onSubmit={(e) => {
                     e.preventDefault();
                     setShowMinioDropdown(false);
-                    void handleOpenMinioDrawing(minioPathInput);
+                    studio.run('minio.open',{path:minioPathInput});
                   }}
                 >
                   <input
@@ -1696,7 +1805,7 @@ export default function App() {
                       <span>历史读取 ({minioHistoryPaths.length})</span>
                       <button
                         type="button"
-                        onClick={() => handleClearMinioHistory()}
+                        onClick={()=>studio.run('minio.history.remove',{all:true})}
                         className="text-rose-400 hover:text-rose-300"
                       >
                         清空
@@ -1711,7 +1820,7 @@ export default function App() {
                             setMinioPathInput(hist);
                             setShowMinioHistoryDropdown(false);
                             setShowMinioDropdown(false);
-                            void handleOpenMinioDrawing(hist);
+                            studio.run('minio.open',{path:hist});
                           }}
                         >
                           <span className="font-mono text-[11px] text-slate-200 truncate flex-1">{hist}</span>
@@ -1719,7 +1828,7 @@ export default function App() {
                             type="button"
                             onClick={(e) => {
                               e.stopPropagation();
-                              handleClearMinioHistory(hist);
+                              studio.run('minio.history.remove',{ref:'object-'+minioHistoryPaths.indexOf(hist)});
                             }}
                             className="p-0.5 text-slate-500 hover:text-rose-400 ml-1"
                           >
@@ -1758,7 +1867,7 @@ export default function App() {
                             onClick={() => {
                               setMinioPathInput(item.path);
                               setShowMinioDropdown(false);
-                              void handleOpenMinioDrawing(item.path, matchedCache);
+                              studio.run('document.open',{ref:'minio:'+item.path});
                             }}
                             className={`w-full text-left px-2.5 py-1.5 rounded-lg text-xs flex items-center justify-between gap-2 transition-colors ${
                               isSelected
@@ -1792,12 +1901,7 @@ export default function App() {
             <button
               type="button"
               data-testid="source-tab-local"
-              onClick={() => {
-                setSourceMode('local');
-                setShowLocalDropdown((v) => !v);
-                setShowSampleDropdown(false);
-                setShowMinioDropdown(false);
-              }}
+              onClick={()=>studio.run('ui.show',{target:showLocalDropdown?'none':'local'})}
               className={`min-h-[32px] sm:min-h-[34px] flex items-center gap-1.5 px-2.5 sm:px-3 py-1.5 rounded-lg text-xs font-medium transition-colors shrink-0 ${
                 sourceMode === 'local' || showLocalDropdown
                   ? 'bg-[#303033] text-white border border-white/10'
@@ -1817,7 +1921,7 @@ export default function App() {
                   data-testid="local-upload-trigger-btn"
                   onClick={() => {
                     setShowLocalDropdown(false);
-                    void handleTriggerLocalUpload();
+                    studio.run('document.choose');
                   }}
                   className="w-full min-h-[34px] px-3 py-2 rounded-lg text-xs font-semibold bg-sky-500 hover:bg-sky-400 text-slate-950 flex items-center justify-center gap-2 transition-colors"
                 >
@@ -1834,7 +1938,7 @@ export default function App() {
                       type="checkbox"
                       data-testid="save-to-workspace-checkbox"
                       checked={saveToWorkspace}
-                      onChange={(e) => handleToggleSaveToWorkspace(e.target.checked)}
+                      onChange={(e) => studio.run('settings.update',{saveToWorkspace:e.target.checked})}
                       className="rounded border-white/20 bg-[#212123] text-sky-500 focus:ring-0 w-3.5 h-3.5 cursor-pointer"
                     />
                     <span className="text-[11px]">{t("持久化保存至工作区")}</span>
@@ -1855,13 +1959,14 @@ export default function App() {
             <button
               type="button"
               data-testid="share-route-url-btn"
-              onClick={() => void handleCopyShareUrl()}
+              disabled={!hasLoadedAnyDrawing||studio.template}
+              onClick={() => studio.run('document.share')}
               className={`min-h-[32px] sm:min-h-[34px] inline-flex items-center justify-center gap-1 px-2 sm:px-2.5 py-1 rounded-lg text-[11px] font-medium border transition-colors shrink-0 ${
                 copiedShareUrl
                   ? 'bg-emerald-950/60 text-emerald-300 border-emerald-500/40'
                   : 'bg-[#242426] hover:bg-[#303033] text-slate-300 border-white/[0.08]'
               }`}
-              aria-label={t("复制分享链接")} title={copiedShareUrl ? "已复制" : "复制分享链接"}
+              aria-label={t("复制分享链接")} title={copiedShareUrl?tr('已复制','Copied'):studio.template?tr('请先导出副本','Export a copy first'):tr('复制原图链接','Copy source link')}
             >
               {copiedShareUrl ? (
                 <>
@@ -1876,11 +1981,11 @@ export default function App() {
               )}
             </button>
 
-            {viewMode === 'viewer' && (
+            {viewMode === 'viewer' && !studioActive && (
               <button
                 type="button"
                 data-testid="reset-viewport-btn"
-                onClick={() => void engineRef.current?.fitToView()}
+                onClick={() => studio.run('viewport.fit')}
                 aria-label={t("居中复位")}
                 title={t("全图居中显示")}
                 className="min-h-[32px] sm:min-h-[34px] px-2 sm:px-2.5 py-1 rounded-lg text-xs font-medium bg-[#242426] hover:bg-[#303033] text-slate-200 border border-white/[0.08] flex items-center gap-1 transition-colors shrink-0"
@@ -1892,24 +1997,25 @@ export default function App() {
           </div>
         </div>
 
-        {/* === 3. 配置与系统组 (Config & Optimization)：工作区配置 + 内存优化 + 缓存管理 + 导出缓存 + 硬件状态 (ml-auto shrink-0 flex-nowrap 绝对禁止换行) === */}
-        {/* [03_ui_design] 永久锁定在最右上角，无论窗口如何拉窄或缩放，严禁折行下掉到第二行 */}
+        <div className="toolbar-monitor"><ResourceMeter /></div>
+        {studioActive&&<button type="button" className="toolbar-more" data-utility-trigger
+          aria-expanded={moreTools} aria-label={tr('更多工具','More tools')} title={tr('更多工具','More tools')}
+          onClick={()=>{studio.run('ui.show',{target:'none'});setMoreTools(!moreTools)}}><Ellipsis size={19}/></button>}
         <div
           data-section="config"
-          className="bg-[#19191b] border border-white/[0.06] p-1 rounded-xl flex items-center gap-1 sm:gap-1.5 shrink-0 flex-nowrap ml-auto"
+          className="bg-[#19191b] border border-white/[0.06] p-1 rounded-xl flex items-center gap-1 sm:gap-1.5 shrink-0 flex-nowrap"
         >
-          <ResourceMeter />
           {/* 工作区目录配置面板开关 */}
           <button
             type="button"
             data-testid="toggle-workspace-config-btn"
-            onClick={() => setShowWorkspaceModal((v) => !v)}
+            onClick={()=>studio.run('workspace.configure',{source:'workspace'})}
             className={`min-h-[32px] sm:min-h-[34px] px-2 py-1 rounded-lg text-xs font-medium border flex items-center justify-center gap-1 transition-colors shrink-0 ${
               showWorkspaceModal
                 ? 'bg-[#303033] text-white border-white/20'
                 : 'bg-[#242426] hover:bg-[#303033] text-slate-300 border-white/[0.08]'
             }`}
-            title={`工作区目录配置 (当前: ${activeWorkspaceDir})`}
+            title={tr('工作区目录','Workspace folder')+' · '+activeWorkspaceDir}
           >
             <History className="w-3.5 h-3.5 text-sky-400 shrink-0" />
 
@@ -1923,7 +2029,7 @@ export default function App() {
           <button
             type="button"
             data-testid="toggle-defense-mode-btn"
-            onClick={toggleDefenseMode}
+            onClick={()=>studio.run('settings.update',{defense:!defenseMode})}
             className={`min-h-[32px] sm:min-h-[34px] flex items-center gap-1 sm:gap-1.5 px-2 py-1 rounded-lg text-xs font-mono border transition-colors shrink-0 ${
               defenseMode
                 ? 'bg-amber-950/50 text-amber-200 border-amber-500/40 hover:bg-amber-900/50'
@@ -1950,7 +2056,7 @@ export default function App() {
           <button
             type="button"
             data-testid="toggle-gzip-cache-panel"
-            data-utility-trigger aria-expanded={showCachePanel} onClick={() => { setShowGpuModal(false); setShowCachePanel(v => !v); }}
+            data-utility-trigger aria-expanded={showCachePanel} onClick={()=>studio.run('ui.show',{target:showCachePanel?'none':'cache'})}
             className={`min-h-[32px] sm:min-h-[34px] flex items-center gap-1 sm:gap-1.5 px-2 py-1 rounded-lg text-xs font-mono border transition-colors shrink-0 ${
               showCachePanel
                 ? 'bg-[#303033] text-white border-white/20'
@@ -1966,7 +2072,7 @@ export default function App() {
           <button
             type="button"
             disabled={!activeCache || progress.isLoading}
-            onClick={() => void handleDownloadGzipFile()}
+            onClick={() => studio.run('cache.export',{fingerprint:undefined})}
             data-testid="export-gzip-btn"
             className="min-h-[32px] sm:min-h-[34px] flex items-center gap-1 px-2 py-1 rounded-lg text-xs font-medium bg-[#242426] hover:bg-[#303033] disabled:opacity-40 text-slate-200 border border-white/[0.08] transition-colors shrink-0"
             title={t("导出当前图纸缓存包 (.dwg.cache.gz)")}
@@ -1979,7 +2085,7 @@ export default function App() {
           <div className="flex items-center bg-[#242426] border border-white/[0.08] rounded-lg p-0.5 text-xs font-mono shrink-0">
             <button
               type="button"
-              data-utility-trigger aria-expanded={showGpuModal} onClick={() => { setShowCachePanel(false); setShowGpuModal(v => !v); }}
+              data-utility-trigger aria-expanded={showGpuModal} onClick={()=>studio.run('ui.show',{target:showGpuModal?'none':'gpu'})}
               className="min-h-[30px] flex items-center gap-1 px-2 py-1 rounded-md text-slate-300 hover:bg-[#303033] hover:text-white transition-colors"
               title={`图形硬件与 WebGL 运行状态: ${gpuInfo.renderer} (${gpuInfo.webglVersion})`}
             >
@@ -1992,7 +2098,7 @@ export default function App() {
             <button
               type="button"
               data-testid="header-about-btn"
-              onClick={() => setShowAboutModal(true)}
+              onClick={()=>studio.run('ui.show',{target:'about'})}
               className="min-h-[30px] flex items-center gap-1 px-2 py-1 rounded-md text-slate-300 hover:bg-[#303033] hover:text-white transition-colors"
                 title={t("关于 DWG-viewer")} aria-label={t("关于 DWG-viewer")}
             >
@@ -2028,7 +2134,7 @@ export default function App() {
                     onClick={() => {
                       setErrorBanner(null);
                       setViewMode('viewer');
-                      void engineRef.current?.loadFromCachedFingerprint(activeCache.fingerprint);
+                      studio.run('document.open',{ref:'cache:'+activeCache.fingerprint});
                     }}
                     className="px-2.5 py-1 rounded-lg bg-emerald-500 hover:bg-emerald-400 disabled:opacity-50 text-slate-950 font-semibold flex items-center gap-1 transition-colors"
                   >
@@ -2039,7 +2145,7 @@ export default function App() {
                   <button
                     type="button"
                     disabled={progress.isLoading}
-                    onClick={() => void handleDownloadGzipFile(activeCache.fingerprint)}
+                    onClick={() => studio.run('cache.export',{fingerprint:activeCache.fingerprint||undefined})}
                     className="px-2.5 py-1 rounded-lg bg-[#242426] hover:bg-[#303033] disabled:opacity-50 text-slate-200 border border-white/10 font-medium flex items-center gap-1 transition-colors"
                   >
                     <HardDriveDownload className="w-3.5 h-3.5 text-sky-400" />
@@ -2049,7 +2155,7 @@ export default function App() {
                   <button
                     type="button"
                     disabled={progress.isLoading}
-                    onClick={() => void handleLoadUrl(urlInput, undefined, true)}
+                    onClick={() => studio.run('document.reload')}
                     className="px-2.5 py-1 rounded-lg bg-[#242426] hover:bg-[#303033] disabled:opacity-50 text-slate-300 border border-white/[0.08] flex items-center gap-1 transition-colors"
                   >
                     <RotateCcw className="w-3 h-3" />
@@ -2062,7 +2168,7 @@ export default function App() {
                 <button
                   type="button"
                   disabled={progress.isLoading}
-                  onClick={() => void engineRef.current?.clearAllCache()}
+                  onClick={() => studio.run('cache.remove',{all:true})}
                   className="px-2.5 py-1 rounded-lg bg-rose-950/50 hover:bg-rose-900/60 text-rose-300 border border-rose-500/30 flex items-center gap-1 transition-colors"
                 >
                   <Trash2 className="w-3 h-3" />
@@ -2072,7 +2178,7 @@ export default function App() {
 
               <button
                 type="button"
-                title={t("关闭")} aria-label={t("关闭")} onClick={() => setShowCachePanel(false)}
+                title={t("关闭")} aria-label={t("关闭")} onClick={()=>studio.run('ui.show',{target:'none'})}
                 className="p-1 text-slate-400 hover:text-white"
               >
                 <X className="w-4 h-4" />
@@ -2174,7 +2280,7 @@ export default function App() {
                     <button
                       type="button"
                       disabled={progress.isLoading}
-                      onClick={() => void handleOpenCachedDrawing(item)}
+                      onClick={() => studio.run('document.open',{ref:'cache:'+item.fingerprint})}
                       className="px-2.5 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-[11px] flex items-center gap-1"
                     >
                       <Play className="w-3 h-3" />
@@ -2182,7 +2288,7 @@ export default function App() {
                     </button>
                     <button
                       type="button"
-                      onClick={() => void handleDownloadGzipFile(item.fingerprint)}
+                      onClick={() => studio.run('cache.export',{fingerprint:item.fingerprint||undefined})}
                       className="px-2 py-1 rounded-lg bg-[#242426] hover:bg-[#303033] text-slate-300 border border-white/[0.08] text-[11px]"
                       title={t("导出缓存包 (.dwg.cache.gz)")}
                     >
@@ -2190,7 +2296,7 @@ export default function App() {
                     </button>
                     <button
                       type="button"
-                      onClick={() => void engineRef.current?.removeCacheEntry(item.fingerprint)}
+                      onClick={() => studio.run('cache.remove',{fingerprint:item.fingerprint})}
                       className="p-1.5 rounded-lg bg-[#242426] hover:bg-rose-950/60 text-slate-400 hover:text-rose-300 border border-white/[0.08]"
                       title={t("删除此条记录")}
                     >
@@ -2218,7 +2324,7 @@ export default function App() {
           </div>
           <button
             type="button"
-            aria-label={t("关闭硬件信息")} title={t("关闭硬件信息")} onClick={() => setShowGpuModal(false)}
+            aria-label={t("关闭硬件信息")} title={t("关闭硬件信息")} onClick={()=>studio.run('ui.show',{target:'none'})}
             className="text-slate-400 hover:text-white p-1 shrink-0"
           >
             <X className="w-3.5 h-3.5" />
@@ -2226,7 +2332,7 @@ export default function App() {
         </div>
       )}
 
-      </header>
+      </header>}
 
       {/* [03_ui_design] 子级微型窗口 1：工作区设置 (取消满横排 Banner，改用优雅居中小弹窗) */}
       {showWorkspaceModal && (
@@ -2264,7 +2370,7 @@ export default function App() {
                 aria-label={t("常用目录选择")}
                 data-testid="workspace-history-select"
                 value={activeWorkspaceDir}
-                onChange={(e) => void handleSwitchWorkspaceDir(e.target.value)}
+                onChange={e=>studio.run('workspace.switch',{ref:'folder-'+workspaceHistory.indexOf(e.target.value),path:e.target.value})}
                 className="px-3 py-2 text-xs font-mono bg-[#252527] border border-white/15 rounded-lg text-slate-200 focus:outline-none focus:border-sky-400/60"
               >
                 {workspaceHistory.map((dir) => (
@@ -2280,7 +2386,7 @@ export default function App() {
               className="flex flex-col gap-1.5"
               onSubmit={(e) => {
                 e.preventDefault();
-                void handleSwitchWorkspaceDir(customWorkspaceInput);
+                studio.run('workspace.switch',{ref:'custom',path:customWorkspaceInput});
                 setShowWorkspaceModal(false);
               }}
             >
@@ -2300,19 +2406,9 @@ export default function App() {
                 {/* 输入框末尾内嵌文件夹图标按钮 */}
                 <button
                   type="button"
-                  onClick={async () => {
-                    if (typeof window !== 'undefined' && window.electronAPI?.selectDirectory) {
-                      const picked = await window.electronAPI.selectDirectory();
-                      if (picked) {
-                        setCustomWorkspaceInput(picked);
-                        void handleSwitchWorkspaceDir(picked);
-                      }
-                    } else {
-                      void handleSelectWorkspaceFolder();
-                    }
-                  }}
+                  onClick={()=>studio.run('workspace.switch')}
                   className="absolute right-1.5 p-1 rounded-md text-slate-400 hover:text-sky-400 hover:bg-white/10 transition-colors"
-                  title={t("浏览文件夹 (调用系统文件管理器)")}
+                  title={tr('浏览文件夹','Browse folders')}
                 >
                   <FolderOpen className="w-4 h-4" />
                 </button>
@@ -2324,7 +2420,7 @@ export default function App() {
                   <button
                     type="button"
                     onClick={() => {
-                      void handleSwitchWorkspaceDir('default');
+                      studio.run('workspace.switch',{ref:'default'});
                       setShowWorkspaceModal(false);
                     }}
                     className="px-2.5 py-1.5 rounded-lg bg-transparent hover:bg-white/5 text-slate-400 hover:text-slate-200 text-xs flex items-center gap-1 transition-colors"
@@ -2466,7 +2562,7 @@ export default function App() {
             <div className="flex items-center justify-between pt-3 border-t border-white/[0.08]">
               <button
                 type="button"
-                onClick={handleResetMinioConfig}
+                onClick={()=>studio.run('minio.connection',{action:'reset'})}
                 className="px-2.5 py-1.5 rounded-lg bg-transparent hover:bg-white/5 text-slate-400 hover:text-slate-200 text-xs flex items-center gap-1 transition-colors"
               >
                 <RotateCcw className="w-3.5 h-3.5" />
@@ -2484,7 +2580,7 @@ export default function App() {
                   type="button"
                   disabled={minioStatus.checking}
                   onClick={() => {
-                    void checkMinioStatus(undefined, true);
+                    studio.run('minio.connection',{action:'test'});
                     setShowMinioConfigBar(false);
                   }}
                   className="px-4 py-1.5 rounded-lg bg-sky-500 hover:bg-sky-400 disabled:opacity-50 text-slate-950 font-semibold text-xs flex items-center gap-1.5 transition-colors"
@@ -2535,31 +2631,34 @@ export default function App() {
         />
 
         {/* === 路由兜底视图 (`/`)：应用首页工作台 (Home Hub) === */}
-        {viewMode === 'home' && (
+        {grantClosed && <div className="workbench grid place-items-center">{tr('本次访问已结束','Access ended')}</div>}
+        {!embedded && viewMode === 'home' && (
           <div data-testid="home-workspace-hub" className="workbench">
             <div className="workbench-inner">
               <div className="desk-heading">
-                <h1>{t("图纸工作台")}</h1>
+                <h1><DraftingCompass size={27}/>{t("图纸工作台")}</h1>
+                <button className="cad-new-file" onClick={()=>studio.run('document.new')}><FilePlus2 size={17}/>{tr('新建图纸','New drawing')}</button>
                 {Capacitor.isNativePlatform() && <span role="note">{t("移动端支持本地文件。工作区与 MinIO 需在桌面端使用。")}</span>}
-                {hasLoadedAnyDrawing && <IconButton label={`返回画布 · ${loadedMeta.fileName}`} data-testid="return-active-canvas-btn" onClick={() => resumeDetail()}><ArrowUpRight /></IconButton>}
+                {hasLoadedAnyDrawing && <IconButton label={`返回画布 · ${loadedMeta.fileName}`} data-testid="return-active-canvas-btn" onClick={()=>studio.run('navigation.resume')}><ArrowUpRight /></IconButton>}
               </div>
+              <StartDrawing service={studio} active={hasLoadedAnyDrawing}/>
               <div className="source-grid">
                 <section className="source-panel" data-testid="home-card-builtin">
                   <div className="source-heading"><FolderOpen /><h2>{t("工作区图纸")}</h2><ValueTag>{samples.length}</ValueTag>
                     <div className="source-actions">
-                      <IconButton label={t("工作区设置")} onClick={() => setShowWorkspaceModal(true)}><SlidersHorizontal /></IconButton>
-                      <IconButton label={t("刷新工作区")} disabled={isScanningSamples} onClick={() => void fetchSamples(activeWorkspaceDir)}><RefreshCw /></IconButton>
+                      <IconButton label={t("工作区设置")} onClick={()=>studio.run('workspace.configure',{source:'workspace'})}><SlidersHorizontal /></IconButton>
+                      <IconButton label={t("刷新工作区")} disabled={isScanningSamples} onClick={()=>studio.run('workspace.refresh')}><RefreshCw /></IconButton>
                     </div>
                   </div>
                   <div className="source-controls">
                     <div className="source-values"><ValueTag label={t("目录")}>{activeWorkspaceDir}</ValueTag>
-                      <IconButton label={t("选择工作区目录")} data-testid="choose-local-workspace-btn" onClick={() => void handleSelectWorkspaceFolder()}><FolderOpen /></IconButton>
+                      <IconButton label={t("选择工作区目录")} data-testid="choose-local-workspace-btn" onClick={()=>studio.run('workspace.switch')}><FolderOpen /></IconButton>
                     </div>
                   </div>
                   <div className="drawing-list">
                     {samples.map(item => {
                       const hit = findCachedDrawing(item.name);
-                      return <DrawingRow key={item.url} name={item.name} size={item.sizeLabel} cached={Boolean(hit)} onOpen={() => void handleOpenBuiltinDrawing(item, hit)} />;
+                      return <DrawingRow key={item.url} name={item.name} size={item.sizeLabel} cached={Boolean(hit)} onOpen={() => studio.run('document.open',{ref:'workspace:'+item.name})} />;
                     })}
                     {!samples.length && <p className="empty-list">{t("目录中暂无图纸")}</p>}
                   </div>
@@ -2568,26 +2667,26 @@ export default function App() {
                   <div className="source-heading"><Cloud /><h2>MinIO</h2>
                     <ValueTag tone={minioStatus.checking ? 'neutral' : minioStatus.connected ? 'ready' : 'warning'}>{minioStatus.checking ? t("连接中") : minioStatus.connected ? t("已连接") : t("未连接")}</ValueTag>
                     <div className="source-actions">
-                      <IconButton label={t("MinIO 连接设置")} onClick={() => setShowMinioConfigBar(true)}><SlidersHorizontal /></IconButton>
-                      <IconButton label={t("刷新存储桶")} disabled={minioStatus.checking} onClick={() => void checkMinioStatus()}><RefreshCw /></IconButton>
+                      <IconButton label={t("MinIO 连接设置")} onClick={()=>studio.run('workspace.configure',{source:'minio'})}><SlidersHorizontal /></IconButton>
+                      <IconButton label={t("刷新存储桶")} disabled={minioStatus.checking} onClick={()=>studio.run('workspace.refresh',{source:'minio'})}><RefreshCw /></IconButton>
                     </div>
                   </div>
                   <div className="source-controls">
                     <div className="source-values">{(minioStatus.endpoint || minioEndpoint) && <ValueTag label={t("节点")}>{minioStatus.endpoint || minioEndpoint}</ValueTag>}{(minioStatus.bucket || minioBucket) && <ValueTag label={t("桶")} tone="info">{minioStatus.bucket || minioBucket}</ValueTag>}
                       {minioStatus.connected && minioStatus.latencyMs != null && <ValueTag>{minioStatus.latencyMs} ms</ValueTag>}
                     </div>
-                    <form className="object-input" onSubmit={e => { e.preventDefault(); void handleOpenMinioDrawing(minioPathInput); }}>
+                    <form className="object-input" onSubmit={e => { e.preventDefault(); studio.run('minio.open',{path:minioPathInput}); }}>
                       <input aria-label={t("MinIO 对象路径")} placeholder={t("对象路径")} value={minioPathInput} onChange={e => setMinioPathInput(e.target.value)} />
                       <IconButton label={t("打开对象")} type="submit"><ArrowUpRight /></IconButton>
                     </form>
                     {!!minioHistoryPaths.length && <details className="recent-paths"><summary>{t("最近访问")}</summary>
-                      {minioHistoryPaths.slice(0, 5).map(path => <button key={path} title={path} onClick={() => { setMinioPathInput(path); void handleOpenMinioDrawing(path); }}>{path}</button>)}
+                      {minioHistoryPaths.slice(0, 5).map(path => <button key={path} title={path} onClick={() => { setMinioPathInput(path); studio.run('minio.open',{path:path}); }}>{path}</button>)}
                     </details>}
                   </div>
                   <div className="drawing-list">
                     {minioStatus.files.map(item => {
                       const hit = findCachedDrawing(item.name);
-                      return <DrawingRow key={item.path} name={item.name} size={item.sizeLabel} path={item.path} cached={Boolean(hit)} onOpen={() => void handleOpenMinioDrawing(item.path, hit)} />;
+                      return <DrawingRow key={item.path} name={item.name} size={item.sizeLabel} path={item.path} cached={Boolean(hit)} onOpen={() => studio.run('document.open',{ref:'minio:'+item.path})} />;
                     })}
                     {!minioStatus.files.length && <p className="empty-list" title={minioStatus.error || undefined}>{minioStatus.checking ? t("正在读取图纸…") : minioStatus.error ? t("连接失败，请检查连接设置") : minioStatus.connected ? t("存储桶中暂无图纸") : t("请配置 MinIO 连接")}</p>}
                   </div>
@@ -2595,14 +2694,14 @@ export default function App() {
                 <section className="source-panel" data-testid="home-card-local">
                   <div className="source-heading"><Upload /><h2>{t("本地文件")}</h2></div>
                   <div className="source-controls">
-                    <button type="button" className="file-drop" data-testid="home-local-upload-dropzone" onClick={() => void handleTriggerLocalUpload()}>
+                    <button type="button" className="file-drop" data-testid="home-local-upload-dropzone" onClick={() => studio.run('document.choose')}>
                       <Upload size={25} /><strong>{t("选择或拖入图纸")}</strong><span>.dwg · .dwg.cache.gz</span>
                     </button>
-                    <label className="save-choice"><input type="checkbox" checked={saveToWorkspace} onChange={e => handleToggleSaveToWorkspace(e.target.checked)} />{t("保存至工作区")}</label>
+                    <label className="save-choice"><input type="checkbox" checked={saveToWorkspace} onChange={e => studio.run('settings.update',{saveToWorkspace:e.target.checked})} />{t("保存至工作区")}</label>
                   </div>
-                  <div className="cache-heading"><h3>{t("图纸缓存")}</h3><ValueTag>{cacheEntries.length}</ValueTag><IconButton label={t("管理缓存")} onClick={() => setShowCachePanel(true)}><FileArchive /></IconButton></div>
+                  <div className="cache-heading"><h3>{t("图纸缓存")}</h3><ValueTag>{cacheEntries.length}</ValueTag><IconButton label={t("管理缓存")} onClick={()=>studio.run('ui.show',{target:'cache'})}><FileArchive /></IconButton></div>
                   <div className="drawing-list">
-                    {cacheEntries.map(item => <DrawingRow key={item.fingerprint} cached name={item.fileName} size={formatByteSize(item.compressedBytes)} onOpen={() => void handleOpenCachedDrawing(item)} />)}
+                    {cacheEntries.map(item => <DrawingRow key={item.fingerprint} cached name={item.fileName} size={formatByteSize(item.compressedBytes)} onOpen={() => studio.run('document.open',{ref:'cache:'+item.fingerprint})} />)}
                     {!cacheEntries.length && <p className="empty-list">{t("暂无缓存")}</p>}
                   </div>
                 </section>
@@ -2717,9 +2816,12 @@ export default function App() {
           </div>
         )}
 
+        <DecisionLayer service={studio}/>
+        {!embedded&&<OperationFeedback service={studio}/>}
+        {studioActive && <Studio key={studio.documentId!} service={studio}/>}
         {/* === 页面下方三大操作组件（拖动查看 / 框选 / 编辑预留）=== */}
         {/* [03_ui_design] 视口悬浮工具栏：区分 APP 移动端大触控区（min-h-[44px]）与桌面端快捷键与悬停反馈 */}
-        {viewMode === 'viewer' && (
+        {viewMode === 'viewer' && !studioActive && !embedded && !progress.isLoading && hasLoadedAnyDrawing && (
           <aside
             role="toolbar"
             aria-label={t("画布交互工具栏")}
@@ -2764,10 +2866,10 @@ export default function App() {
         {showAboutModal && (
           <AboutDialog onDismiss={() => setShowAboutModal(false)}>
               <div className="about-heading"><CadBrandLogoSvg className="size-8" /><h2 id="about-dialog-title">DWG-viewer</h2>
-                <IconButton label={t("关闭关于")} data-testid="close-about-modal-btn" onClick={() => setShowAboutModal(false)}><X /></IconButton>
+                <IconButton label={t("关闭关于")} data-testid="close-about-modal-btn" onClick={()=>studio.run('ui.show',{target:'none'})}><X /></IconButton>
               </div>
               <dl className="about-details">
-                <div><dt>{t("语言")}</dt><dd><select className="rounded bg-neutral-700 px-2 py-1" aria-label={t("语言")} value={language} onChange={e => setLanguage(e.target.value === 'en' ? 'en' : 'zh')}><option value="zh">简体中文</option><option value="en">English</option></select></dd></div>
+                <div><dt>{t("语言")}</dt><dd><select className="rounded bg-neutral-700 px-2 py-1" aria-label={t("语言")} value={language} onChange={e => studio.run('settings.update',{language:e.target.value})}><option value="zh">简体中文</option><option value="en">English</option></select></dd></div>
                 <div><dt>{t("版本")}</dt><dd><ValueTag>v{appVersion}</ValueTag></dd></div>
                 <div><dt>{t("运行环境")}</dt><dd><ValueTag>{window.electronAPI ? t("Windows 桌面端") : t("浏览器")}</ValueTag></dd></div>
                 <div><dt>{t("图形接口")}</dt><dd><ValueTag>{gpuInfo.webglVersion.toUpperCase()}</ValueTag></dd></div>

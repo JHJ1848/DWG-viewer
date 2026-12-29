@@ -6,9 +6,22 @@ files:
   - "dist/**/*"
   - "electron/main.cjs"
   - "electron/preload.cjs"
+  - "electron/agent*.cjs"
   - "electron/server.cjs"
   - "public/**/*"
   - "package.json"
+extraResources:
+  - from: "node_modules/@mlightcad/libredwg-converter/LICENSE"
+    to: "licenses/GPL-3.0.txt"
+  - from: "docs/third-party.md"
+    to: "licenses/third-party.md"
+  - from: "scripts/dwg-mcp.cjs"
+    to: "dwg-mcp.cjs"
+  - from: ".local/cad-io/publish"
+    to: "cad-io"
+    filter:
+      - "**/*"
+      - "!**/*.pdb"
 win:
   icon: "build/icon.ico"
   target:

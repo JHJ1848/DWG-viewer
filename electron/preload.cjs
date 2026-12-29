@@ -77,6 +77,7 @@ contextBridge.exposeInMainWorld('electronAPI', {
       return { ok: false, error: err?.message || 'saveFileAsDialog IPC failed' };
     }
   },
+  saveCadCopy: payload => ipcRenderer.invoke('file:saveCadCopy', payload),
   /**
    * 调用原生文件夹对话框选择自定义工作区目录
    */
@@ -123,3 +124,50 @@ contextBridge.exposeInMainWorld('electronAPI', {
     return () => ipcRenderer.removeListener('app:openFile', handler);
   },
 });
+
+// The page gets a small callback API, never an IPC object, pipe locator or
+// permission-grant method. The main process independently checks frame & origin.
+if (process.isMainFrame) {
+  const subscribe = (channel, callback) => {
+    if (typeof callback !== 'function') return () => {};
+    const listener = (_event, value) => callback(value);
+    ipcRenderer.on(channel, listener);
+    return () => ipcRenderer.removeListener(channel, listener);
+  };
+  contextBridge.exposeInMainWorld('dwgAgent', {
+    onRequest: callback => subscribe('agent:request', callback),
+    onCancel: callback => subscribe('agent:cancel', callback),
+    respond: (id, result) => ipcRenderer.send('agent:result', id, result),
+    status: () => ipcRenderer.invoke('agent:status'),
+    showSession: () => ipcRenderer.invoke('agent:showSession'),
+    onStatus: callback => subscribe('agent:statusChanged', callback),
+    documentChanged: id => ipcRenderer.send('agent:document', id),
+    revoke: () => ipcRenderer.invoke('agent:revoke'),
+  });
+
+  // Only the named, visible targets can be captured. Arbitrary selectors, file
+  // paths, script expressions and screen coordinates never cross this API.
+  const targets = new Map([
+    ['canvas','[data-testid="mlightcad-viewport"]'],
+    ['toolbar','.app-toolbar'],
+    ['review','[data-cad-panel="review"]'],
+    ['history','[data-cad-panel="history"]'],
+    ['properties','[data-cad-panel="properties"]'],
+  ]);
+  ipcRenderer.on('agent:target', (_event, id, target) => {
+    const selector = targets.get(target);
+    const el = selector && document.querySelector(selector);
+    const blocked = document.hidden || document.querySelector('dialog[open],[aria-modal="true"]') ||
+      (target === 'canvas' && document.querySelector('[data-testid="home-workspace-hub"]'));
+    let rect = null;
+    if (el && !blocked && el.checkVisibility({opacityProperty:true,visibilityProperty:true})) {
+      const box = el.getBoundingClientRect();
+      const x = Math.max(0, Math.ceil(box.left));
+      const y = Math.max(0, Math.ceil(box.top));
+      const width = Math.min(innerWidth, Math.floor(box.right)) - x;
+      const height = Math.min(innerHeight, Math.floor(box.bottom)) - y;
+      if (width > 0 && height > 0) rect = {x,y,width,height};
+    }
+    ipcRenderer.send('agent:result', id, {ok:true, data:rect});
+  });
+}

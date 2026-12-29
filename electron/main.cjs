@@ -7,7 +7,8 @@
  * 4. 完备的系统托盘 (System Tray) 常驻生命周期，支持后台挂起、查看日志与安全退出；
  * 5. 拦截 file:/// 协议发往 /api/ 与 /samples/ 的数据请求，无缝反代至本地内嵌 Express 服务。
  */
-const { app, BrowserWindow, ipcMain, dialog, Tray, Menu, shell, session } = require('electron');
+const { app, BrowserWindow, ipcMain, dialog, Tray, Menu, shell, session, clipboard } = require('electron');
+const { installAgentBridge } = require('./agent-host.cjs');
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
@@ -42,7 +43,9 @@ try {
 }
 console.log(`[DWG-viewer] 当前日志输出路径: ${LOG_FILE}`);
 
+const startInTray = process.argv.includes('--start-in-tray');
 let mainWindow = null;
+let agentBridge = null;
 let tray = null;
 let isQuitting = false;
 let activeServerPort = 3000;
@@ -86,6 +89,7 @@ function logToFile(msg, err = null) {
 // 全局未捕获异常与 Promise 拒绝兜底记录与弹窗告警
 process.on('uncaughtException', (err) => {
   logToFile('全局未捕获异常 (uncaughtException):', err);
+  if(startInTray)return;
   try {
     dialog.showErrorBox(
       'DWG-viewer 运行异常',
@@ -107,6 +111,7 @@ if (!gotTheLock) {
   app.quit();
 } else {
   app.on('second-instance', (_event, commandLine) => {
+    if(commandLine.includes('--start-in-tray'))return;
     logToFile('接收到二次实例唤醒请求');
     if (mainWindow) {
       mainWindow.show();
@@ -143,6 +148,7 @@ async function startInProcessServer() {
 
   process.env.NODE_ENV = 'production';
   const { startServer } = require(serverScript);
+  logToFile('内置服务已载入，开始分配端口');
   for (let port = 3000; ; port++) {
     try {
       await startServer(port);
@@ -174,7 +180,7 @@ function isSupportedElectronFilePath(targetPath) {
 }
 
 // [01_dwg_render Stage1] 与 src/shared/fileFormats.ts (canOverwriteSave: false) 及 server.ts 保持一致：禁止原路径覆写 CAD/缓存与 FBX 文件
-const OVERWRITE_FORBIDDEN_ELECTRON_EXTS = new Set(['.dwg', '.gz', '.fbx']);
+const OVERWRITE_FORBIDDEN_ELECTRON_EXTS = new Set(['.dwg', '.dxf', '.gz', '.fbx']);
 
 function isOverwriteForbiddenElectronPath(targetPath) {
   const baseLower = path.basename(String(targetPath || '').trim()).toLowerCase();
@@ -326,6 +332,15 @@ function installMenu() {
         { label: '简体中文', type: 'radio', checked: !en, click: () => setLanguage('zh') },
         { label: 'English', type: 'radio', checked: en, click: () => setLanguage('en') },
       ] },
+      { label: 'Agent', submenu: [
+        { label: en ? 'Copy MCP configuration' : '复制 MCP 配置', click: () => {
+          const script = app.isPackaged ? path.join(process.resourcesPath, 'dwg-mcp.cjs')
+            : path.join(__dirname, '..', 'scripts', 'dwg-mcp.cjs');
+          clipboard.writeText(JSON.stringify({mcpServers:{'dwg-viewer':{command:'node',args:[script]}}},null,2));
+        } },
+        { label: en ? 'Session permissions' : '会话授权', click: () => void agentBridge?.showSession() },
+        { label: en ? 'Revoke access' : '撤销授权', click: () => agentBridge?.revoke() },
+      ] },
     ] },
     { role: 'help', label: en ? 'Help' : '帮助', submenu: [{ role: 'about' }] },
   ]));
@@ -346,7 +361,7 @@ function createMainWindow() {
     backgroundColor: '#0F1117',
     title: 'DWG-viewer',
     icon: fs.existsSync(appIconPath) ? appIconPath : undefined,
-    show: true, // 彻底废除 show: false，弹出即呈现深色内联骨架屏，0.05秒秒开，杜绝隐形假死与黑屏感
+    show: !startInTray,
     autoHideMenuBar: false,
     webPreferences: {
       preload: path.join(__dirname, 'preload.cjs'),
@@ -356,6 +371,7 @@ function createMainWindow() {
   });
 
   // 加载错误防护与重试（服务端口连接被拒时降级为 loadFile 兜底）
+  agentBridge = installAgentBridge(mainWindow, activeServerUrl, () => language);
   mainWindow.webContents.on('did-fail-load', (_event, errorCode, errorDescription, validatedURL) => {
     logToFile(`页面加载失败 [${validatedURL}]: ${errorDescription} (${errorCode})`);
     if (errorCode === -102 /* ERR_CONNECTION_REFUSED */) {
@@ -366,7 +382,7 @@ function createMainWindow() {
     }
   });
 
-  let hasShownTrayBalloon = false;
+  let hasShownTrayBalloon = startInTray;
 
   // 拦截关闭事件：默认最小化到系统托盘后台常驻
   mainWindow.on('close', (event) => {
@@ -389,6 +405,7 @@ function createMainWindow() {
   });
 
   mainWindow.on('closed', () => {
+    agentBridge = null;
     mainWindow = null;
   });
 
@@ -626,6 +643,56 @@ ipcMain.handle('file:saveDirect', async (_event, payload) => {
   }
 });
 
+// Use an exclusive create, including through the old Save As dialog. A user's
+// choice in the native dialog cannot authorize overwriting an existing CAD file.
+async function writeNewCadCopy(targetPath, bytes) {
+  const handle = await fs.promises.open(targetPath, 'wx', 0o600);
+  try {
+    await handle.writeFile(bytes);
+    await handle.sync();
+    const stat = await handle.stat();
+    await handle.close();
+    return stat;
+  } catch (error) {
+    await handle.close().catch(() => {});
+    await fs.promises.unlink(targetPath).catch(() => {});
+    throw error;
+  }
+}
+
+ipcMain.handle('file:saveCadCopy', async (event, payload) => {
+  const en = language === 'en';
+  const invalid = { ok:false, error:en ? 'Invalid drawing copy.' : '图纸副本无效。' };
+  try {
+    const owner = mainWindow;
+    const trusted = () => owner && owner === mainWindow && !owner.isDestroyed() &&
+      event.sender === owner.webContents && event.senderFrame === owner.webContents.mainFrame &&
+      new URL(event.senderFrame.url).origin === new URL(activeServerUrl).origin &&
+      ['localhost', '127.0.0.1', '[::1]'].includes(new URL(event.senderFrame.url).hostname);
+    if (!trusted() || !['dwg', 'dxf'].includes(payload?.format) ||
+        !(payload.buffer instanceof ArrayBuffer) || !payload.buffer.byteLength) return invalid;
+    const {format} = payload;
+    const bytes = Buffer.from(payload.buffer);
+    if (format === 'dwg' && !/^AC10\d\d/.test(bytes.toString('ascii', 0, 6))) return invalid;
+    const name = path.basename(String(payload.defaultFileName || 'drawing-copy'))
+      .replace(/\.(dwg|dxf)$/i,'').replace(/[\\/:*?"<>|\x00-\x1f]/g,'_').slice(0,180);
+    const result = await dialog.showSaveDialog(owner, {
+      title: en ? 'Save a new drawing copy' : '保存图纸副本',
+      defaultPath: (name || 'drawing-copy') + '.' + format,
+      filters: [{ name: format.toUpperCase(), extensions: [format] }],
+    });
+    if (result.canceled || !result.filePath) return { ok:false, canceled:true };
+    if (!trusted() || path.extname(result.filePath).toLowerCase() !== '.' + format) return invalid;
+    await writeNewCadCopy(result.filePath, bytes);
+    return { ok:true };
+  } catch (error) {
+    if (error.code === 'EEXIST') {
+      return {ok:false,error:en ? 'File already exists. Choose a new name.' : '文件已存在，请使用新文件名。'};
+    }
+    return {ok:false,error:en ? 'Could not save the drawing copy.' : '图纸副本保存失败。'};
+  }
+});
+
 // IPC 1d [01_dwg_render Stage1]: 原生「另存为」对话框并原子落盘
 ipcMain.handle('file:saveAsDialog', async (_event, payload) => {
   try {
@@ -651,7 +718,9 @@ ipcMain.handle('file:saveAsDialog', async (_event, payload) => {
     }
 
     const nodeBuffer = Buffer.from(payload.buffer);
-    const nextStat = await writeFileAtomically(targetPath, nodeBuffer);
+    const nextStat = /\.(dwg|dxf)$/i.test(targetPath.trim())
+      ? await writeNewCadCopy(targetPath, nodeBuffer)
+      : await writeFileAtomically(targetPath, nodeBuffer);
     return {
       ok: true,
       filePath: targetPath,
@@ -701,12 +770,14 @@ app.whenReady().then(async () => {
   try {
     await startInProcessServer();
   } catch (error) {
-    dialog.showErrorBox('DWG-viewer', String(error.message || error));
+    logToFile('内置服务启动失败',error?.stack || String(error));
+    if(!startInTray)dialog.showErrorBox('DWG-viewer', String(error.message || error));
     app.quit();
     return;
   }
   createMainWindow();
   createTray();
+  if(startInTray&&!tray)mainWindow.showInactive();
 
   app.on('activate', () => {
     if (BrowserWindow.getAllWindows().length === 0) {

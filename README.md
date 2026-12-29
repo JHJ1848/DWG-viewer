@@ -6,9 +6,17 @@
 
 选择 Web 技术的好处是，**图纸解码和画布渲染可以独立于业务系统复用**。工作区、MinIO 或本地文件提供 DWG 字节；Web Worker 调用 LibreDWG WebAssembly 解码，整理二维图元；MLightCAD 与 Three.js 将几何和文字绘制到 WebGL 画布。Electron 为这套前端补上本机文件选择、菜单和资源监控。内部系统可以保留自己的登录、文件权限和存储服务，把授权后的文件交给预览引擎；下文给出 Vue 组件与 iframe 两种接入方式。
 
-当前仓库公开源码，尚未声明项目级许可证。私有系统复用或再分发前，请确认项目授权及所用依赖的许可条件。
+当前仓库公开源码，尚未声明项目级许可证。私有系统复用或再分发前，请确认项目授权及[所用依赖的许可条件](docs/third-party.md)。
 
-[下载 Windows x64 安装包](https://github.com/JHJ1848/DWG-viewer/releases/latest) · [查看演示图纸](public/samples/canteen.dwg)
+[下载 Windows x64 安装包](https://github.com/JHJ1848/DWG-viewer/releases/download/v0.0.2/DWG-viewer-0.0.2-x64-Setup.exe) · [发布说明与校验值](https://github.com/JHJ1848/DWG-viewer/releases/tag/v0.0.2) · [查看演示图纸](public/samples/canteen.dwg)
+
+## v0.0.2 图纸工作台
+
+单击图元即可选择，拖动画布平移，右键打开常用操作。按 `Ctrl+K` 搜索命令，按 `?` 查看快捷键。编辑与复核功能处于预览阶段，导出只生成独立副本，请保留原图。
+
+- 打开 `canteen.dwg`，在复核面板切换侧栏、专注与台账，在同一张图上定位、退回和确认问题。内网系统可参考[双人复核示例](docs/review-host.md)。
+- 新建图纸后可直接画图或输入 `batch` 预览一组编辑，支持本机草稿和单独导出副本。[使用说明](docs/studio.md) · [几何能力](docs/cad-geometry.md) · [源图元边界](docs/cad-source-matrix.md) · [文件保真检查](docs/cad-io.md)
+- 桌面端在「设置 → Agent」提供 MCP 配置、会话授权与撤销。连接申请与敏感操作在应用内确认。用户和外部 Agent 共用状态、编辑规则和历史记录。[操作说明](docs/agent-bridge.md) · [操作清单与对照结果](docs/operations.md) · [配套 Skill](skills/dwg-viewer/SKILL.md)
 
 ## 功能与优化
 
@@ -54,6 +62,9 @@ cd DWG-viewer
 # 2. 安装全部项目依赖（会自动触发 postinstall 钩子执行 OLE 高清光栅化补丁）
 npm install
 
+# 导出 DWG / DXF 副本需要本机写入器，开发环境使用 .NET 10 SDK
+npm run build:cad
+
 # 3. 编译生产后端服务脚本 (输出 electron/server.cjs)
 npm run build:server
 
@@ -66,7 +77,7 @@ npm run build
 # Web 端全功能开发调试（支持本地 3000 端口同源服务）：
 npm run dev
 
-# 单元测试（19 项用例自测）：
+# 运行现有单元测试
 npm test
 
 # Windows 桌面端调试（需 Windows 环境）：
@@ -75,7 +86,8 @@ npm run electron:dev
 # Windows 桌面端发版打包（输出 NSIS 安装包到 release/<版本号>/，需 Windows 环境）：
 npm run electron:build
 
-# 若 Windows 资源编辑器 rcedit 报错，可在前两项构建成功后生成未签名安装包：
+# 若 Windows 资源编辑器 rcedit 报错，确认已生成 dist、桌面服务和自包含写入器后可运行
+# npm run publish:cad
 # npx electron-builder --win "-c.win.signAndEditExecutable=false" --publish never
 ```
 

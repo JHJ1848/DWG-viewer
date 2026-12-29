@@ -128,9 +128,10 @@ if (fs.existsSync(emfDistMjs)) {
   }
 }
 
-// 7. Clean node_modules/.vite to ensure Vite rebuilds deps with new patches
+// The production build reads the patched modules directly. An already-running
+// dev server still needs its optimized chunks until its next startup.
 const viteDir = path.join(root, 'node_modules/.vite');
-if (fs.existsSync(viteDir)) {
+if (process.env.npm_lifecycle_event !== 'build' && fs.existsSync(viteDir)) {
   try {
     fs.rmSync(viteDir, { recursive: true, force: true });
     console.log('[Patch] Cleaned node_modules/.vite cache directory');

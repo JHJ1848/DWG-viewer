@@ -11,13 +11,22 @@ try {
     bundle: true,
     platform: 'node',
     format: 'cjs',
-    packages: 'external',
+    // Electron's installed dependency tree may flatten transitive Express modules
+    // differently from the development workspace. Ship a self-contained server.
+    external: ['vite'],
+    target: 'node20',
+    // Escape control characters in bundled code-page tables so checkouts with
+    // CRLF conversion preserve all bytes in those mappings.
+    supported: {'template-literal': false},
+    minify: true,
+    legalComments: 'eof',
     outfile: path.resolve(__dirname, 'server.cjs'),
     banner: {
       js: 'const __import_meta_url = require("url").pathToFileURL(require("path").resolve(__dirname, "..", "server.js")).href;',
     },
     define: {
       'import.meta.url': '__import_meta_url',
+      'process.env.NODE_ENV': '"production"',
     },
   });
   console.log('[build-server] Successfully compiled server.ts to electron/server.cjs');

@@ -256,6 +256,7 @@ export function resolveMinioDwgUrl(
   trimmed = trimmed.replace(/／/g, '/');
 
   // 3. Local static sample drawings or public assets: preserve as local relative path
+  if (trimmed === '/templates/studio-blank.dwg') return trimmed;
   if (trimmed.startsWith('/samples/') || trimmed.startsWith('samples/')) {
     return trimmed.startsWith('/') ? trimmed : `/${trimmed}`;
   }

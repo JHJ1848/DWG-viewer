@@ -39,7 +39,6 @@ import {
 import {
   clearAllGzipCacheEntries,
   deleteGzipCacheEntry,
-  findGzipCacheByFileName,
   getAndDecompressGzipCache,
   getRawGzipCacheRecord,
   listGzipCacheEntries,
@@ -133,6 +132,8 @@ export interface DwgCacheStatusInfo {
 }
 
 export interface DwgLoadedMeta {
+  sourceRevision?: string;
+  original?: Blob;
   fileName: string;
   fileSizeLabel: string;
   versionLabel: string;
@@ -143,6 +144,9 @@ export interface DwgLoadedMeta {
 }
 
 export interface DwgViewerCallbacks {
+  privateSession?: boolean;
+  beforeLoad?: () => boolean | Promise<boolean>;
+  onSceneRelease?: () => void;
   onProgress?: (state: DwgProgressState) => void;
   onLoaded?: (meta: DwgLoadedMeta) => void;
   onError?: (message: string) => void;
@@ -191,6 +195,8 @@ export const DEFAULT_NODES: DwgProgressNode[] = DETECTING_NODES;
 export { calculateAdaptiveChunkSize } from '../utils/deviceProfile';
 
 interface PendingParseContext {
+  sourceRevision?: string;
+  privateSession?: boolean;
   fileName: string;
   versionLabel: string;
   bypassCache?: boolean;
@@ -286,7 +292,7 @@ class CachedLibreDwgConverter extends AcDbLibreDwgConverter {
     const sessionToken = ctx?.sessionToken;
     // IMPORTANT: Capture byteLength BEFORE super.parse(data) transfers and detaches the ArrayBuffer to Web Worker!
     const inputByteLength = data.byteLength;
-    const fingerprint = computeDwgFingerprint(data);
+    const fingerprint = ctx?.sourceRevision ? 'dwg_3_sha256_' + ctx.sourceRevision : computeDwgFingerprint(data);
 
     // 2. Query L1 (IndexedDB) + L2 (Server Shared Disk) Gzip Cache (unless user requested forced re-parse)
     if (!bypassCache) {
@@ -367,6 +373,7 @@ class CachedLibreDwgConverter extends AcDbLibreDwgConverter {
       sessionToken
     );
 
+    if (ctx?.privateSession) return parsedResult;
     setTimeout(() => {
       void (async () => {
         try {
@@ -792,6 +799,7 @@ export class DwgViewerEngine {
   }
 
   private async releasePreviousSceneBeforeLoad(): Promise<void> {
+    this.callbacks.onSceneRelease?.();
     // [11_agent_refactor Phase0] 切图前立即清理旧图纸遗留的异步 refit 定时器，防止误重置新图视口
     this.clearRefitTimer();
     try {
@@ -815,6 +823,7 @@ export class DwgViewerEngine {
    * Refreshes and emits the list of locally cached Gzip drawings.
    */
   public async refreshCacheList(): Promise<LocalGzipCacheMeta[]> {
+    if (this.callbacks.privateSession) return [];
     const entries = await listGzipCacheEntries();
     this.callbacks.onCacheListChanged?.(entries);
     return entries;
@@ -1088,38 +1097,9 @@ export class DwgViewerEngine {
     const resolvedUrl = resolveMinioDwgUrl(trimmedUrl);
     const fileName = options.fileName || extractFileNameFromUrl(resolvedUrl);
 
-    // =========================================================================
-    // 🛡️ 同名匹配优先法则 (Same-name Matching Rule Safeguard):
-    // 若目标是标准 .dwg 文件且未开启强制重新解析 (bypassCache !== true)：
-    // 先检查 L1 (IndexedDB) 与 L2 (服务端共享) 中是否存在同名 DWG 的 Gzip 缓存。
-    // 若命中，直接路由至 loadFromCachedFingerprint 进行极速加载，彻底免去大文件网络传输与 WASM 二进制解码！
-    // =========================================================================
-    // [11_agent_refactor Phase0] 在查询缓存索引前即分配 urlLoadToken，确保缓存命中/回退路径全程受同一并发令牌保护
+    // File names can be reused across revisions. Resolve the source before looking up its cache.
+    if (await this.callbacks.beforeLoad?.() === false) return false;
     const urlLoadToken = ++this.activeLoadToken;
-
-    if (!options.bypassCache && !isGzipCacheFile(fileName)) {
-      try {
-        const matchedCache = await findGzipCacheByFileName(fileName);
-        if (urlLoadToken !== this.activeLoadToken) {
-          return false;
-        }
-        if (matchedCache && matchedCache.fingerprint) {
-          return await this.loadFromCachedFingerprint(
-            matchedCache.fingerprint,
-            urlLoadToken
-          );
-        }
-      } catch {
-        if (urlLoadToken !== this.activeLoadToken) {
-          return false;
-        }
-        // Fallback to standard network fetch
-      }
-    }
-
-    if (urlLoadToken !== this.activeLoadToken) {
-      return false;
-    }
     this.tracker.start('', 'detecting');
     this.tracker.setStage(
       'FETCH_OR_READ',
@@ -1212,9 +1192,10 @@ export class DwgViewerEngine {
     bypassCache = false,
     inheritedLoadToken?: number
   ): Promise<boolean> {
+    if (inheritedLoadToken === undefined && await this.callbacks.beforeLoad?.() === false) return false;
     // Auto-detect if the buffer or fileName is a Gzip-compressed cache file (.dwg.cache.gz)
     if (isGzipCacheFile(fileName, buffer)) {
-      return this.loadFromGzipCacheBuffer(fileName, buffer, sourceUrl, inheritedLoadToken);
+      return this.loadFromGzipCacheBuffer(fileName, buffer, sourceUrl, inheritedLoadToken ?? ++this.activeLoadToken);
     }
 
     const docManager = AcApDocManager.tryGetInstance();
@@ -1246,10 +1227,19 @@ export class DwgViewerEngine {
     this.currentZStats = null;
     this.currentHas3dElevation = true;
     const cleanDwgName = normalizeDwgFileNameForConverter(fileName);
+    // Worker transfer detaches the ArrayBuffer. Keep a separate immutable source only for editable sessions.
+    const privateSession = Boolean(this.callbacks.privateSession);
+    const sourceRevision = globalThis.crypto?.subtle
+      ? Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256', buffer)), b => b.toString(16).padStart(2,'0')).join('')
+      : undefined;
+    if (sessionToken !== this.activeLoadToken) return false;
+    const original = !privateSession && !this.memoryProfile.isMobile && sourceRevision
+      ? new Blob([buffer], { type: 'application/acad' }) : undefined;
     this.converter.setPendingContext({
+      sourceRevision, privateSession,
       fileName: cleanDwgName,
       versionLabel: headerInfo.versionLabel,
-      bypassCache,
+      bypassCache: bypassCache || privateSession || !sourceRevision,
       sessionToken,
     });
 
@@ -1333,6 +1323,7 @@ export class DwgViewerEngine {
         : undefined;
 
       this.callbacks.onLoaded?.({
+        original, sourceRevision,
         fileName: cleanDwgName,
         fileSizeLabel,
         versionLabel: headerInfo.versionLabel,
@@ -1367,6 +1358,7 @@ export class DwgViewerEngine {
     sourceUrl?: string,
     inheritedLoadToken?: number
   ): Promise<boolean> {
+    if (this.callbacks.privateSession || (inheritedLoadToken === undefined && await this.callbacks.beforeLoad?.() === false)) return false;
     const docManager = AcApDocManager.tryGetInstance();
     if (!docManager || !this.converter) {
       this.tracker.error();
@@ -1554,6 +1546,7 @@ export class DwgViewerEngine {
     fingerprint: string,
     inheritedLoadToken?: number
   ): Promise<boolean> {
+    if (this.callbacks.privateSession || (inheritedLoadToken === undefined && await this.callbacks.beforeLoad?.() === false)) return false;
     const docManager = AcApDocManager.tryGetInstance();
     if (!docManager || !this.converter) {
       this.callbacks.onError?.('预览引擎尚未完成初始化');
@@ -1569,10 +1562,6 @@ export class DwgViewerEngine {
     );
 
     try {
-      await this.releasePreviousSceneBeforeLoad();
-      if (sessionToken !== this.activeLoadToken) {
-        return false;
-      }
       const hit = await getAndDecompressGzipCache(
         fingerprint,
         (pct, detail) => {
@@ -1589,6 +1578,8 @@ export class DwgViewerEngine {
         throw new Error('该图纸缓存记录不存在或已过期');
       }
 
+      await this.releasePreviousSceneBeforeLoad();
+      if (sessionToken !== this.activeLoadToken) return false;
       const meta = hit.meta;
       const decompressMs = hit.decompressMs;
       const hitLayer = hit.hitLayer;
@@ -1825,6 +1816,8 @@ export class DwgViewerEngine {
    *    - 标记 `view.markLayoutAsInitialized` 与 `_externallyFramedLayouts`，阻断 SDK 异步定时器回弹重置视口；
    *    - 若图元正在流式分批转换中（`view.isProcessingEntities`），启动自适应监听，在全部图元转换完毕后自动再次执行精细聚焦。
    */
+  public cancelPendingRefit(): void { this.clearRefitTimer(); }
+
   public async fitToView(): Promise<void> {
     const docManager = AcApDocManager.tryGetInstance();
     if (!docManager) return;

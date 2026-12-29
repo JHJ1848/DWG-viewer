@@ -1,0 +1,35 @@
+:root { color-scheme: dark; color: #ededf0; background: #111113; font: 14px/1.5 "Segoe UI","Microsoft YaHei",sans-serif; }
+* { box-sizing: border-box }
+body { margin: 0; height: 100dvh; display: flex; flex-direction: column }
+header, nav, h1, button { display: flex; align-items:center; gap: 10px }
+header, nav { padding: 9px 18px; background:#1b1b1d; border-bottom: 1px solid #333336 }
+h1 { margin: 0; font-size: 16px; letter-spacing: .03em }
+h1 svg {width: 20px; height:20px}
+svg { width: 16px; height:16px; fill:none; stroke:currentColor; stroke-width:1.75; stroke-linecap:round; stroke-linejoin:round }
+.tag { color:#c4c4ca; background:#323237; padding:3px 7px; border-radius:5px; font-size:12px }
+#online { color:#a5a5ae; font-size:13px }
+#online[data-ready] { color:#9fe1c5 }
+#online[data-alert] { color:#e9b872 }
+.space { flex:1 }
+nav { background:#151517 }
+.subject { color:#c8c8ce; font-weight:500 }
+select,button { min-width:0; min-height:32px; font:inherit; color:inherit; background:#242427; border:1px solid #3a3a3e; border-radius:7px; padding:4px 9px; cursor:pointer }
+select:hover,button:hover { background:#343438 }
+button:focus-visible, select:focus-visible {outline: 2px solid #b8e6d4; outline-offset: 2px}
+button:disabled,select:disabled { cursor:default; opacity:.45 }
+#issue { flex:1 }
+#focus,#retry { background:#f2f2f4; border-color:transparent; color:#161618; font-weight:600; padding:4px 14px }
+#focus:hover,#retry:hover { background:#dcdcde }
+#retry {margin:20px auto 0}
+main, #stage, iframe { position:relative; min-height:0; flex:1; width:100%; height:100%; border:none; display:block }
+#notice {position:absolute;inset:0;background:#111113;display:flex;flex-direction:column;justify-content:center;align-items:center;padding:20px;text-align:center}
+h2 {font-size:18px;margin:0 0 7px}
+p {color:#b2b2bb;margin:0;max-width:480px}
+[hidden] {display:none!important}
+@media (max-width:680px){
+  header, nav {gap:6px; padding:7px 8px}
+  #online,.subject,.tag {display:none}
+  select,button {font-size:12px; padding:4px}
+  #focus {padding:4px 8px;gap:4px}
+  h1 {font-size:14px}
+}

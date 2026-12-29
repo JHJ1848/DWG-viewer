@@ -1,0 +1,47 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>食堂单体 · 成果复核</title>
+  <link rel="stylesheet" href="/review-host/host.css">
+  <script src="/review-host/host.js" type="module"></script>
+</head>
+<body>
+  <header>
+    <h1><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 5h18v14H3zM7 2v6m10-6v6M7 13l3 3 7-6"/></svg>成果复核</h1>
+    <span class="tag">本地样例</span>
+    <span id="online" role="status" aria-live="polite">连接中</span>
+    <div class="space"></div>
+    <select id="role" title="演示身份" aria-label="演示身份">
+      <option value="reviewer">复核员 · 陈宇</option>
+      <option value="inspector">检查员 · 林宁</option>
+    </select>
+    <button id="revoke" title="撤销当前授权" aria-label="撤销当前授权" disabled>
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 10h14v11H5zM8 10V7a4 4 0 1 1 8 0v3M12 14v3"/></svg>
+    </button>
+  </header>
+  <nav aria-label="工单">
+    <span class="subject">食堂单体</span>
+    <select id="revision" title="成果版本" aria-label="成果版本">
+      <option value="R03">R03 · 工单版本</option>
+      <option value="R04">R04 · 换版演示</option>
+    </select>
+    <select id="issue" aria-label="工单问题" disabled></select>
+    <button id="focus" disabled>
+      <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="8"/><circle cx="12" cy="12" r="2"/><path d="M12 1v4m0 14v4M1 12h4m14 0h4"/></svg>定位
+    </button>
+    <button id="refresh" title="重新取图并同步工单" aria-label="重新取图并同步工单">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 11a9 9 0 0 1 16-5l2 2m0-6v6h-6M21 13a9 9 0 0 1-16 5l-2-2m0 6v-6h6"/></svg>
+    </button>
+  </nav>
+  <main>
+    <div id="stage"></div>
+    <div id="notice" role="status" aria-live="polite">
+      <h2 id="headline">正在打开工单</h2>
+      <p id="detail">正在核对图纸版本与访问权限。</p>
+      <button id="retry" hidden>重新授权</button>
+    </div>
+  </main>
+</body>
+</html>
